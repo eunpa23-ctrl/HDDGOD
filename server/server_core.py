@@ -1843,7 +1843,7 @@ async def get_standard_shortcuts():
     shortcuts = {}
     if os.path.isdir(STANDARD_SHORTCUTS_DIR):
         for fname in os.listdir(STANDARD_SHORTCUTS_DIR):
-            if fname.lower().endswith(".lnk"):
+            if fname.lower().endswith((".lnk", ".url")):
                 fpath = os.path.join(STANDARD_SHORTCUTS_DIR, fname)
                 if os.path.isfile(fpath):
                     with open(fpath, "rb") as f:
@@ -1910,7 +1910,7 @@ async def save_captured_icon_layout(payload: dict):
         os.makedirs(STANDARD_SHORTCUTS_DIR, exist_ok=True)
         for fname, b64 in shortcuts.items():
             safe_name = os.path.basename(str(fname))
-            if not safe_name.lower().endswith(".lnk"):
+            if not safe_name.lower().endswith((".lnk", ".url")):
                 continue
             try:
                 with open(os.path.join(STANDARD_SHORTCUTS_DIR, safe_name), "wb") as f:

@@ -303,21 +303,63 @@ class DesktopIconArranger:
 
     @staticmethod
     def _desktop_dirs() -> list:
+        import winreg
         dirs = [r"C:\Users\Public\Desktop"]
         users_root = r"C:\Users"
         if os.path.isdir(users_root):
             try:
                 for entry in os.listdir(users_root):
-                    if entry.lower() in ("public", "default", "default user", "all users"):
+                    if entry.lower() in ("default", "default user", "all users"):
                         continue
-                    d = os.path.join(users_root, entry, "Desktop")
-                    if os.path.isdir(d):
-                        dirs.append(d)
+                    for sub in ("Desktop", os.path.join("OneDrive", "Desktop"), os.path.join("OneDrive", "바탕 화면")):
+                        d = os.path.join(users_root, entry, sub)
+                        if os.path.isdir(d):
+                            dirs.append(d)
             except Exception:
                 pass
         user_desk = os.path.join(os.path.expanduser("~"), "Desktop")
         if os.path.isdir(user_desk):
             dirs.append(user_desk)
+
+        # 레지스트리(HKEY_USERS)에서 리다이렉트된 바탕화면 경로(Shell Folders / User Shell Folders) 탐색
+        try:
+            i = 0
+            while True:
+                try:
+                    sid = winreg.EnumKey(winreg.HKEY_USERS, i)
+                except OSError:
+                    break
+                i += 1
+                if sid.endswith("_Classes") or sid in (".DEFAULT", "S-1-5-18", "S-1-5-19", "S-1-5-20"):
+                    continue
+                profile_dir = ""
+                try:
+                    with winreg.OpenKey(
+                        winreg.HKEY_LOCAL_MACHINE,
+                        rf"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid}",
+                    ) as pk:
+                        profile_dir, _ = winreg.QueryValueEx(pk, "ProfileImagePath")
+                        profile_dir = os.path.expandvars(str(profile_dir))
+                except Exception:
+                    pass
+                for reg_sub in (
+                    rf"{sid}\Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders",
+                    rf"{sid}\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+                ):
+                    try:
+                        with winreg.OpenKey(winreg.HKEY_USERS, reg_sub) as k:
+                            val, _ = winreg.QueryValueEx(k, "Desktop")
+                            p = str(val)
+                            if profile_dir and "%USERPROFILE%" in p.upper():
+                                p = re.sub(r"%USERPROFILE%", lambda _: profile_dir, p, flags=re.IGNORECASE)
+                            p = os.path.expandvars(p)
+                            if os.path.isdir(p):
+                                dirs.append(p)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
         seen = set()
         out = []
         for d in dirs:
@@ -325,20 +367,21 @@ class DesktopIconArranger:
             if os.path.isdir(d) and nd not in seen:
                 seen.add(nd)
                 out.append(d)
+        logger.info(f"📂 탐색된 바탕화면 디렉터리: {out}")
         return out
 
     def collect_desktop_shortcuts(self, item_names: list) -> dict:
-        """기준 PC 바탕화면에서 표준 레이아웃에 해당하는 .lnk 파일들을 base64로 수집 (넷플릭스 제외)"""
+        """기준 PC 바탕화면에서 표준 레이아웃에 해당하는 .lnk/.url 파일들을 base64로 수집 (넷플릭스/팟플레이어 제외)"""
         target_norms = {self._norm_name(n) for n in item_names if n}
         target_strips = {self._strip_num_norm(n) for n in item_names if n}
         shortcuts = {}
         for d in self._desktop_dirs():
             try:
                 for fname in os.listdir(d):
-                    if not fname.lower().endswith(".lnk"):
+                    if not fname.lower().endswith((".lnk", ".url")):
                         continue
                     stem = os.path.splitext(fname)[0]
-                    if "넷플릭스" in stem or "netflix" in stem.lower():
+                    if any(ex in stem.lower() for ex in ("넷플릭스", "netflix", "팟플레이어", "potplayer")):
                         continue
                     if self._norm_name(stem) in target_norms or self._strip_num_norm(stem) in target_strips:
                         fpath = os.path.join(d, fname)
@@ -349,55 +392,104 @@ class DesktopIconArranger:
                 logger.warning(f"바로가기 수집 예외({d}): {e}")
         return shortcuts
 
+    @staticmethod
+    def _dedup_key(stem: str) -> str:
+        s = re.sub(r"^\s*\d+\s*[\.\-\)]\s*", "", stem)
+        while True:
+            ns = re.sub(r"(\s*-\s*바로\s*가기|\s*바로\s*가기|\s*-\s*복사본|\s*\(\d+\))+\s*$", "", s)
+            if ns == s:
+                break
+            s = ns
+        return s.replace(" ", "").lower()
+
     def sync_shortcuts(self, shortcuts: dict) -> dict:
-        """없는 표준 .lnk 복사 및 중복(7.중국 전용관, 번호없는 신작전용관) 삭제"""
+        """1~8 연번 자동 변경, 누락 표준 .lnk/.url 복사 및 중복 바로가기 자동 정리"""
         copied = []
         removed = []
+        renamed = []
         dirs = self._desktop_dirs()
         public_dir = r"C:\Users\Public\Desktop"
         if not os.path.isdir(public_dir) and dirs:
             public_dir = dirs[0]
 
+        # Step A: 8.누드 사진 전용관 -> 7번, 9.극장최신영화 -> 8번 연번 자동 변경
+        for d in dirs:
+            try:
+                for fname in list(os.listdir(d)):
+                    src = os.path.join(d, fname)
+                    low_fn = fname.lower()
+                    if not (low_fn.endswith((".lnk", ".url")) or os.path.isdir(src)):
+                        continue
+                    stem, ext = (fname, "") if os.path.isdir(src) else os.path.splitext(fname)
+                    st_norm = self._norm_name(stem)
+                    new_stem = None
+                    if st_norm.startswith("8.누드사진"):
+                        new_stem = "7.누드 사진 전용관"
+                    elif st_norm.startswith("9.극장최신"):
+                        new_stem = "8.극장최신영화"
+                    if new_stem:
+                        dst = os.path.join(d, new_stem + ext)
+                        try:
+                            if not os.path.exists(dst):
+                                os.rename(src, dst)
+                                renamed.append(f"{fname}->{new_stem}{ext}")
+                            elif os.path.normcase(src) != os.path.normcase(dst):
+                                os.remove(src)
+                                removed.append(fname)
+                        except Exception as re_err:
+                            logger.warning(f"바로가기 이름 변경 실패({fname}): {re_err}")
+            except Exception:
+                pass
+
+        # Step B: 없는 표준 바로가기 복사
         existing_norms = set()
-        existing_strips = set()
-        existing_files = []
+        existing_dedup = set()
         for d in dirs:
             try:
                 for fname in os.listdir(d):
-                    if fname.lower().endswith(".lnk"):
+                    if fname.lower().endswith((".lnk", ".url")):
                         stem = os.path.splitext(fname)[0]
                         existing_norms.add(self._norm_name(stem))
-                        existing_strips.add(self._strip_num_norm(stem))
-                        existing_files.append((d, fname, os.path.join(d, fname)))
+                        existing_dedup.add(self._dedup_key(stem))
             except Exception:
                 pass
 
         for fname, b64 in (shortcuts or {}).items():
             safe_name = os.path.basename(fname)
-            if not safe_name.lower().endswith(".lnk"):
+            if not safe_name.lower().endswith((".lnk", ".url")):
                 continue
             stem = os.path.splitext(safe_name)[0]
             if "넷플릭스" in stem or "netflix" in stem.lower():
                 continue
             st_norm = self._norm_name(stem)
-            st_strip = self._strip_num_norm(stem)
-            if st_norm not in existing_norms and (len(st_strip) < 2 or st_strip not in existing_strips):
+            st_dedup = self._dedup_key(stem)
+            if st_norm not in existing_norms and (len(st_dedup) < 2 or st_dedup not in existing_dedup):
                 try:
                     dest = os.path.join(public_dir, safe_name)
                     with open(dest, "wb") as f:
                         f.write(base64.b64decode(b64))
                     existing_norms.add(st_norm)
-                    if len(st_strip) >= 2:
-                        existing_strips.add(st_strip)
-                    existing_files.append((public_dir, safe_name, dest))
+                    if len(st_dedup) >= 2:
+                        existing_dedup.add(st_dedup)
                     copied.append(safe_name)
                 except Exception as e:
                     logger.warning(f"바로가기 복사 실패({safe_name}): {e}")
 
+        # Step C: 중복 바로가기 자동 정리 (PC-04 하단 복사본 등 + 7.중국전용관 + 번호없는 신작전용관)
+        existing_files = []
+        for d in dirs:
+            try:
+                for fname in os.listdir(d):
+                    if fname.lower().endswith((".lnk", ".url")):
+                        existing_files.append((d, fname, os.path.join(d, fname)))
+            except Exception:
+                pass
+
         has_5_china = any(self._norm_name(os.path.splitext(fn)[0]) == "5.중국전용관" for _, fn, _ in existing_files)
         has_1_sinjak = any(self._norm_name(os.path.splitext(fn)[0]) == "1.신작전용관" for _, fn, _ in existing_files)
 
-        for _, fn, fpath in existing_files:
+        surviving_files = []
+        for d, fn, fpath in existing_files:
             stem_norm = self._norm_name(os.path.splitext(fn)[0])
             should_del = False
             if has_5_china and stem_norm == "7.중국전용관":
@@ -408,17 +500,50 @@ class DesktopIconArranger:
                 try:
                     os.remove(fpath)
                     removed.append(fn)
+                    continue
                 except Exception as e:
                     logger.warning(f"중복 바로가기 삭제 실패({fpath}): {e}")
+            surviving_files.append((d, fn, fpath))
 
-        if copied or removed:
+        standard_stems = {self._norm_name(os.path.splitext(fn)[0]) for fn in (shortcuts or {}).keys()}
+        standard_keys = {self._dedup_key(os.path.splitext(fn)[0]) for fn in (shortcuts or {}).keys()}
+        standard_keys.update({
+            "신작전용관", "일본노모전용관", "일본유모전용관", "서양노모전용관",
+            "중국전용관", "일본자막전용관", "누드사진전용관", "극장최신영화", "한국소설",
+        })
+
+        groups = {}
+        for d, fn, fpath in surviving_files:
+            stem = os.path.splitext(fn)[0]
+            if "넷플릭스" in stem or "netflix" in stem.lower():
+                continue
+            dk = self._dedup_key(stem)
+            if dk in standard_keys:
+                groups.setdefault(dk, []).append((d, fn, fpath, stem))
+
+        for dk, grp in groups.items():
+            if len(grp) <= 1:
+                continue
+            grp.sort(key=lambda item: (
+                0 if self._norm_name(item[3]) in standard_stems else 1,
+                0 if not any(tok in item[3] for tok in ("바로 가기", "바로가기", "복사본", "(")) else 1,
+                len(item[1]),
+            ))
+            for _, fn, fpath, _ in grp[1:]:
+                try:
+                    os.remove(fpath)
+                    removed.append(fn)
+                except Exception as e:
+                    logger.warning(f"중복 바로가기 정리 실패({fpath}): {e}")
+
+        if copied or removed or renamed:
             try:
                 ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
             except Exception:
                 pass
             time.sleep(1.0)
 
-        return {"copied": copied, "removed": removed}
+        return {"copied": copied, "removed": removed, "renamed": renamed}
 
     def normalize_browser_windows(self) -> dict:
         """열려있는 인터넷 창(Chrome/Edge)을 1개만 남기고 우측 하단 작은 크기로 통일 후 최소화-복원하여 크기 고정"""
@@ -501,4 +626,197 @@ class DesktopIconArranger:
             "found": len(browsers),
             "closed": closed_cnt,
             "target_rect": [tx, ty, tw, th],
+        }
+
+    def maintain_potplayer(self, check_update: bool = True) -> dict:
+        """팟플레이어 최신 버전 자동 업데이트(1일 1회) 및 실행 시 최소화 방지·적정 크기(65%) 복원 테스트"""
+        import json
+        import subprocess
+        import urllib.request
+        from datetime import datetime
+
+        candidates = [
+            r"C:\Program Files\DAUM\PotPlayer\PotPlayerMini64.exe",
+            r"C:\Program Files\DAUM\PotPlayer\PotPlayer64.exe",
+            r"C:\Program Files (x86)\DAUM\PotPlayer\PotPlayerMini.exe",
+            r"C:\Program Files (x86)\DAUM\PotPlayer\PotPlayer.exe",
+        ]
+        exe_path = next((p for p in candidates if os.path.isfile(p)), None)
+        if not exe_path:
+            return {"status": "not_installed"}
+
+        updated = False
+        state_file = r"C:\ZeusAgent\potplayer_update_state.json"
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        state = {}
+        try:
+            if os.path.isfile(state_file):
+                with open(state_file, "r", encoding="utf-8") as f:
+                    state = json.load(f) or {}
+        except Exception:
+            state = {}
+
+        if check_update and state.get("last_checked_date") != today_str:
+            is_x86 = "(x86)" in exe_path
+            setup_url = (
+                "https://t1.daumcdn.net/potplayer/PotPlayer/Version/Latest/PotPlayerSetup.exe"
+                if is_x86
+                else "https://t1.daumcdn.net/potplayer/PotPlayer/Version/Latest/PotPlayerSetup64.exe"
+            )
+            try:
+                req = urllib.request.Request(setup_url, method="HEAD", headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    etag = resp.headers.get("ETag", "")
+                    clen = resp.headers.get("Content-Length", "")
+                    lmod = resp.headers.get("Last-Modified", "")
+                sig = f"{etag}|{clen}|{lmod}".strip("|")
+                if sig and sig != state.get("last_sig", ""):
+                    installer = r"C:\ZeusAgent\PotPlayerSetup_latest.exe"
+                    try:
+                        os.makedirs(r"C:\ZeusAgent", exist_ok=True)
+                        dl_req = urllib.request.Request(setup_url, headers={"User-Agent": "Mozilla/5.0"})
+                        with urllib.request.urlopen(dl_req, timeout=60) as dl_resp, open(installer, "wb") as out_f:
+                            shutil.copyfileobj(dl_resp, out_f)
+                        subprocess.run(
+                            ["taskkill", "/F", "/IM", "PotPlayer*"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=10,
+                        )
+                        time.sleep(0.5)
+                        subprocess.run([installer, "/S"], timeout=120)
+                        updated = True
+                        state["last_sig"] = sig
+                        state["last_updated_date"] = today_str
+                    finally:
+                        try:
+                            if os.path.isfile(installer):
+                                os.remove(installer)
+                        except Exception:
+                            pass
+                elif sig:
+                    state["last_sig"] = sig
+                state["last_checked_date"] = today_str
+                try:
+                    os.makedirs(r"C:\ZeusAgent", exist_ok=True)
+                    with open(state_file, "w", encoding="utf-8") as f:
+                        json.dump(state, f, ensure_ascii=False, indent=2)
+                except Exception:
+                    pass
+            except Exception as ue:
+                logger.warning(f"팟플레이어 업데이트 확인 생략: {ue}")
+
+        # 실제 데스크톱에 팟플레이어 실행 후 최소화 여부 및 창 크기 테스트/정규화
+        self._ensure_desktop()
+        import win32con
+        import win32process
+
+        si = win32process.STARTUPINFO()
+        si.lpDesktop = r"WinSta0\Default"
+        si.dwFlags = win32con.STARTF_USESHOWWINDOW
+        si.wShowWindow = win32con.SW_SHOWNORMAL
+        try:
+            win32process.CreateProcess(
+                None,
+                f'"{exe_path}"',
+                None,
+                None,
+                False,
+                0,
+                None,
+                os.path.dirname(exe_path),
+                si,
+            )
+        except Exception as ce:
+            return {"status": "launch_failed", "exe": exe_path, "updated": updated, "error": str(ce)}
+
+        user32 = ctypes.windll.user32
+
+        class RECT(ctypes.Structure):
+            _fields_ = [
+                ("left", ctypes.c_long),
+                ("top", ctypes.c_long),
+                ("right", ctypes.c_long),
+                ("bottom", ctypes.c_long),
+            ]
+
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+        def find_pot_windows():
+            found = []
+
+            def cb(hwnd, lparam):
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                cls_buf = ctypes.create_unicode_buffer(256)
+                user32.GetClassNameW(hwnd, cls_buf, 256)
+                ttl_buf = ctypes.create_unicode_buffer(256)
+                user32.GetWindowTextW(hwnd, ttl_buf, 256)
+                cl = cls_buf.value.lower()
+                tl = ttl_buf.value.lower()
+                if "potplayer" in cl or "potplayer" in tl or "팟플레이어" in ttl_buf.value:
+                    found.append(hwnd)
+                return True
+
+            user32.EnumWindows(WNDENUMPROC(cb), 0)
+            return found
+
+        pot_hwnds = []
+        for _ in range(16):
+            pot_hwnds = find_pot_windows()
+            if pot_hwnds:
+                break
+            time.sleep(0.25)
+
+        if not pot_hwnds:
+            return {"status": "window_not_found", "exe": exe_path, "updated": updated}
+
+        hwnd = pot_hwnds[0]
+        was_minimized = bool(user32.IsIconic(hwnd))
+        rc_before = RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(rc_before))
+        before_rect = [
+            rc_before.left,
+            rc_before.top,
+            rc_before.right - rc_before.left,
+            rc_before.bottom - rc_before.top,
+        ]
+
+        sw = user32.GetSystemMetrics(0) or 1920
+        sh = user32.GetSystemMetrics(1) or 1080
+        tw = int(sw * 0.65)
+        th = int(sh * 0.65)
+        tx = max(0, (sw - tw) // 2)
+        ty = max(0, (sh - th) // 2)
+
+        SW_RESTORE = 9
+        SWP_NOZORDER = 0x0004
+        SWP_NOACTIVATE = 0x0010
+        user32.ShowWindow(hwnd, SW_RESTORE)
+        user32.SetWindowPos(hwnd, 0, tx, ty, tw, th, SWP_NOZORDER | SWP_NOACTIVATE)
+        time.sleep(0.4)
+
+        rc_after = RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(rc_after))
+        after_rect = [
+            rc_after.left,
+            rc_after.top,
+            rc_after.right - rc_after.left,
+            rc_after.bottom - rc_after.top,
+        ]
+        is_minimized_after = bool(user32.IsIconic(hwnd))
+
+        WM_CLOSE = 0x0010
+        for h in find_pot_windows():
+            user32.PostMessageW(h, WM_CLOSE, 0, 0)
+        time.sleep(1.0)
+
+        return {
+            "status": "ok",
+            "exe": exe_path,
+            "updated": updated,
+            "was_minimized": was_minimized,
+            "is_minimized_after": is_minimized_after,
+            "before_rect": before_rect,
+            "after_rect": after_rect,
         }

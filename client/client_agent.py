@@ -560,6 +560,11 @@ class ZeusClientAgent:
                 logger.info(f"🪟 바탕화면 정렬 연계 인터넷 창 통일 완료: {win_res}")
             except Exception as we:
                 logger.warning(f"인터넷 창 통일 생략: {we}")
+            try:
+                pot_res = arranger.maintain_potplayer(check_update=True)
+                logger.info(f"🎬 팟플레이어 업데이트/크기 점검 완료: {pot_res}")
+            except Exception as pe:
+                logger.warning(f"팟플레이어 점검 생략: {pe}")
         except Exception as e:
             logger.error(f"바탕화면 아이콘 정렬 실패: {e}")
 

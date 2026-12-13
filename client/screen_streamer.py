@@ -221,7 +221,7 @@ class ScreenStreamer:
         self._last_sent_ts = 0.0
 
     def is_text_input_active(self) -> bool:
-        """원격 PC 현재 포커스/커서가 텍스트 입력 필드(I-Beam, 캐럿, Edit 컨트롤)인지 초경량 판별"""
+        """원격 PC 현재 포커스/커서가 텍스트 입력 필드(I-Beam, 캐럿, Edit 컨트롤)인지 클릭 좌표 영역 대조로 정밀 판별"""
         ensure_default_desktop()
         try:
             user32 = ctypes.windll.user32
@@ -230,8 +230,33 @@ class ScreenStreamer:
             h_ibeam = user32.LoadCursorW(None, ctypes.c_void_p(32513))  # IDC_IBEAM
 
             ci = CURSORINFO(cbSize=ctypes.sizeof(CURSORINFO))
-            if user32.GetCursorInfo(ctypes.byref(ci)) and h_ibeam and ci.hCursor == h_ibeam:
+            has_ci = bool(user32.GetCursorInfo(ctypes.byref(ci)))
+            if has_ci and h_ibeam and ci.hCursor == h_ibeam:
                 return True
+
+            if has_ci:
+                px, py = ci.ptScreenPos.x, ci.ptScreenPos.y
+            else:
+                pt_cur = wintypes.POINT()
+                if not user32.GetCursorPos(ctypes.byref(pt_cur)):
+                    return False
+                px, py = pt_cur.x, pt_cur.y
+
+            def _pt_in_rect(rc, pad_x: int = 8, pad_y: int = 8) -> bool:
+                return (
+                    (rc.left - pad_x) <= px <= (rc.right + pad_x)
+                    and (rc.top - pad_y) <= py <= (rc.bottom + pad_y)
+                )
+
+            def _pt_in_hwnd(hwnd, pad: int = 8) -> bool:
+                if not hwnd or not user32.IsWindowVisible(hwnd):
+                    return False
+                rc = wintypes.RECT()
+                if not user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+                    return False
+                if (rc.right - rc.left) <= 0 or (rc.bottom - rc.top) <= 0:
+                    return False
+                return _pt_in_rect(rc, pad, pad)
 
             fg = user32.GetForegroundWindow()
             if fg:
@@ -239,14 +264,31 @@ class ScreenStreamer:
                 if tid:
                     gti = GUITHREADINFO(cbSize=ctypes.sizeof(GUITHREADINFO))
                     if user32.GetGUIThreadInfo(tid, ctypes.byref(gti)):
-                        if gti.hwndCaret or (gti.flags & 1):
-                            return True
                         if gti.hwndFocus:
                             cls_buf = ctypes.create_unicode_buffer(128)
                             user32.GetClassNameW(gti.hwndFocus, cls_buf, 128)
                             cls_lower = cls_buf.value.lower()
                             if any(tok in cls_lower for tok in _TEXT_CONTROL_CLASSES):
-                                return True
+                                return _pt_in_hwnd(gti.hwndFocus, pad=8)
+
+                        if gti.hwndCaret and (gti.flags & 1) and user32.IsWindowVisible(gti.hwndCaret):
+                            rc = wintypes.RECT()
+                            if user32.GetWindowRect(gti.hwndCaret, ctypes.byref(rc)):
+                                w = rc.right - rc.left
+                                h = rc.bottom - rc.top
+                                if 0 < w <= 900 and 0 < h <= 200:
+                                    return _pt_in_rect(rc, 8, 8)
+                                if gti.rcCaret.right > gti.rcCaret.left or gti.rcCaret.bottom > gti.rcCaret.top:
+                                    pt1 = wintypes.POINT(gti.rcCaret.left, gti.rcCaret.top)
+                                    pt2 = wintypes.POINT(gti.rcCaret.right, gti.rcCaret.bottom)
+                                    if user32.ClientToScreen(gti.hwndCaret, ctypes.byref(pt1)) and user32.ClientToScreen(gti.hwndCaret, ctypes.byref(pt2)):
+                                        caret_rc = wintypes.RECT(
+                                            min(pt1.x, pt2.x),
+                                            min(pt1.y, pt2.y),
+                                            max(pt1.x, pt2.x),
+                                            max(pt1.y, pt2.y),
+                                        )
+                                        return _pt_in_rect(caret_rc, 180, 45)
             return False
         except Exception:
             return False

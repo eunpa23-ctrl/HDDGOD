@@ -555,6 +555,11 @@ class ZeusClientAgent:
                 return
             result = arranger.arrange_icons(layout)
             logger.info(f"🧹 바탕화면 아이콘 정렬 완료: {result}")
+            try:
+                win_res = arranger.normalize_browser_windows()
+                logger.info(f"🪟 바탕화면 정렬 연계 인터넷 창 통일 완료: {win_res}")
+            except Exception as we:
+                logger.warning(f"인터넷 창 통일 생략: {we}")
         except Exception as e:
             logger.error(f"바탕화면 아이콘 정렬 실패: {e}")
 

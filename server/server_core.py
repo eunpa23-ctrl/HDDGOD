@@ -37,7 +37,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("ZeusServer")
 
-_stats_lock = threading.Lock()
+_stats_lock = threading.RLock()
 
 def get_daily_stats_file() -> str:
     return os.path.join(get_root_dir(), "server", "daily_stats.json")
@@ -241,6 +241,7 @@ async def lifespan(app):
     asyncio.create_task(notify_tunnel_url_to_telegram())
     if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
         asyncio.create_task(telegram_alert_loop())
+        asyncio.create_task(morning_health_report_daemon())
     asyncio.create_task(auto_optimize_loop())
     from server.pica_watchdog import pica_dog
     from common.config import config as cfg
@@ -335,16 +336,18 @@ class ServerScreenManager:
         self.viewers = set()
         self.task = None
         self.lock = asyncio.Lock()
+        self._last_text_input = False
 
     def get_streamer(self):
         if self.streamer is None:
             from client.screen_streamer import ScreenStreamer
-            self.streamer = ScreenStreamer(target_width=1280, quality=55)
+            self.streamer = ScreenStreamer(target_width=1600, quality=75)
         return self.streamer
 
     async def add_viewer(self, websocket: WebSocket):
         async with self.lock:
             self.viewers.add(websocket)
+            self.get_streamer().reset_frame_cache()
             if self.task is None or self.task.done():
                 self.task = asyncio.create_task(self._capture_loop())
 
@@ -361,8 +364,15 @@ class ServerScreenManager:
         try:
             while self.viewers:
                 frame_b64 = await asyncio.to_thread(streamer.capture_frame_base64)
+                text_input = await asyncio.to_thread(streamer.is_text_input_active)
+                payload = None
                 if frame_b64:
-                    payload = json.dumps({"frame": frame_b64, "dpr": 1.0})
+                    payload = json.dumps({"frame": frame_b64, "dpr": 1.0, "text_input": text_input})
+                elif text_input != self._last_text_input:
+                    payload = json.dumps({"event": "TEXT_FOCUS", "active": text_input})
+                self._last_text_input = text_input
+
+                if payload:
                     disconnected = []
                     for ws in list(self.viewers):
                         try:
@@ -385,6 +395,21 @@ class ServerScreenManager:
         try:
             streamer = self.get_streamer()
             await asyncio.to_thread(streamer.handle_remote_input, evt_type, data)
+            if evt_type in ("CLICK", "MOUSE_UP"):
+                await asyncio.sleep(0.08)
+                is_text = await asyncio.to_thread(streamer.is_text_input_active)
+                self._last_text_input = is_text
+                payload = json.dumps({"event": "TEXT_FOCUS", "active": is_text, "from_click": True})
+                disconnected = []
+                for ws in list(self.viewers):
+                    try:
+                        await ws.send_text(payload)
+                    except Exception:
+                        disconnected.append(ws)
+                if disconnected:
+                    async with self.lock:
+                        for ws in disconnected:
+                            self.viewers.discard(ws)
         except Exception as e:
             logger.error(f"[ServerScreenManager] 원격 입력 처리 예외: {e}")
 
@@ -493,6 +518,25 @@ active_clients: Dict[str, WebSocket] = {}
 dashboard_subscribers: set = set()
 
 # --- 웹 페이지 라우트 ---
+
+@app.get("/api/health")
+async def health_check():
+    """와치독 전용 정밀 헬스체크: 이벤트 루프 및 스레드 풀 정상 여부 교차 검증"""
+    import asyncio
+    import time
+    loop = asyncio.get_running_loop()
+    # 스레드 풀이 고갈되어 블로킹되었는지 교차 검증 (run_in_executor)
+    t0 = time.time()
+    thread_ok = await loop.run_in_executor(None, lambda: True)
+    thread_latency = round((time.time() - t0) * 1000, 2)
+    return {
+        "status": "ok",
+        "thread_pool_ok": thread_ok,
+        "thread_latency_ms": thread_latency,
+        "timestamp": time.time(),
+        "active_clients_count": len(active_clients)
+    }
+
 
 @app.get("/", response_class=HTMLResponse)
 async def get_dashboard(request: Request):
@@ -786,28 +830,27 @@ async def client_websocket(websocket: WebSocket, client_id: str):
                     if seat_id and seat_id != session_key:
                         active_clients[seat_id] = websocket
 
-                # ⚡ 카운터(PicaLive 메인 창) 실측 좌석 색상 판별 결과 '절대 우선권' 부여
+                # ⚡ 카운터(PicaLive 메인 창) 실측 좌석 색상 판별 결과 우선권 부여
+                # 단, 피카 창이 최소화된 동안에는 손님 PC의 실시간 pica_status 보고를 최우선 적용!
                 target_seat = seat_id or resolve_seat_for_ip_or_mac(ip=reported_ip, mac=mac)
                 if target_seat:
                     try:
                         s_num = int(str(target_seat).replace("PC-", "").replace("pc-", ""))
-                        from server.pica_counter_controller import get_last_known_counter_state, get_counter_seat_states
-                        known_st = get_last_known_counter_state(s_num)
-                        if not known_st:
-                            known_st = get_counter_seat_states().get(s_num)
-                        if known_st and known_st != "OFFLINE":
-                            pica_st = known_st
+                        from server.pica_counter_controller import get_last_known_counter_state, get_counter_seat_states, is_pica_window_iconic, update_counter_state
+                        if not is_pica_window_iconic():
+                            known_st = get_last_known_counter_state(s_num)
+                            if not known_st:
+                                known_st = get_counter_seat_states().get(s_num)
+                            if known_st and known_st != "OFFLINE":
+                                pica_st = known_st
+                        else:
+                            # 최소화 중 손님 PC 에이전트가 보고한 유효 상태를 카운터 상태 캐시에도 반영
+                            if pica_st in ("USING", "LOCKED", "ADMIN"):
+                                update_counter_state(s_num, pica_st)
                     except Exception:
                         pass
 
                 target_watchdog_id = seat_id if seat_id else session_key
-
-                # 🎬 넷플릭스 실행 감지 (상태가 CLOSED/UNKNOWN/없음 -> RUNNING/LOGGED_IN/NAVIGATING 전환 시 카운팅)
-                prev_client_info = watchdog.clients.get(target_watchdog_id, {})
-                prev_nf = str(prev_client_info.get("netflix_status") or "CLOSED").upper()
-                cur_nf = str(netflix_st or "CLOSED").upper()
-                if cur_nf in ["RUNNING", "LOGGED_IN", "NAVIGATING_TO_LOGIN"] and prev_nf not in ["RUNNING", "LOGGED_IN", "NAVIGATING_TO_LOGIN"]:
-                    record_netflix_launch(target_watchdog_id)
 
                 watchdog.update_heartbeat(target_watchdog_id, reported_ip, mac, uwf_st, netflix_st, version=ver_st, hostname=client_id, pica_status=pica_st, cpu=cpu_metric, ram=ram_metric, ram_used_gb=ram_used_gb, ram_total_gb=ram_total_gb)
 
@@ -830,12 +873,13 @@ async def client_websocket(websocket: WebSocket, client_id: str):
 
             elif p_type == PacketType.SCREEN_FRAME:
                 frame = data.get("frame", "")
+                text_input = bool(data.get("text_input", False))
                 targets = [k for k in [session_key, seat_id, client_id] if k]
                 v_cnt = sum(remote_relay.get_viewer_count(t) for t in targets)
                 cnt = getattr(app.state, f"fc_{session_key}", 0) + 1
                 setattr(app.state, f"fc_{session_key}", cnt)
-                logger.info(f"[{session_key}] 📺 프레임 #{cnt} 수신 (바이트: {len(frame)}, 대상 뷰어수: {v_cnt}명)")
-                asyncio.create_task(remote_relay.broadcast_frame_to_targets(targets, frame))
+                logger.debug(f"[{session_key}] 📺 프레임 #{cnt} 수신 (바이트: {len(frame)}, 대상 뷰어수: {v_cnt}명)")
+                asyncio.create_task(remote_relay.broadcast_frame_to_targets(targets, frame, text_input=text_input))
 
             elif p_type == PacketType.ERROR_REPORT:
                 error_msg = data.get("error", "Unknown error")
@@ -991,7 +1035,7 @@ async def remote_view_websocket(websocket: WebSocket, client_id: str):
     """원격 제어 뷰어 연결 (좌석 ID / 실제 ID 스마트 브리지)"""
     await websocket.accept()
 
-    # ⚡ 서버 PC 자체 원격 스트리밍 처리
+    # ⚡ 서버 PC 자체 원격 제어 요청 처리
     if client_id.upper() in ["SERVER", "HOST", "0", "LOCAL"]:
         await server_screen_mgr.add_viewer(websocket)
         try:
@@ -999,6 +1043,9 @@ async def remote_view_websocket(websocket: WebSocket, client_id: str):
                 raw = await websocket.receive_text()
                 evt_data = json.loads(raw)
                 evt_type = evt_data.get("event")
+                if evt_type == "PING":
+                    await websocket.send_text(json.dumps({"event": "PONG", "ts": evt_data.get("ts")}))
+                    continue
                 await server_screen_mgr.handle_input(evt_type, evt_data)
         except WebSocketDisconnect:
             pass
@@ -1011,17 +1058,22 @@ async def remote_view_websocket(websocket: WebSocket, client_id: str):
     if actual_cid != client_id:
         remote_relay.add_viewer(actual_cid, websocket)
 
-    # 뷰어 접속 즉시 해당 PC에 화면 스트리밍 가동 명령 전달 (멱등성 보장)
+    # 뷰어 접속 즉시 해당 PC에 화면 스트리밍 가동 및 키프레임 요청 전달 (멱등성 보장)
     ws = get_client_ws(client_id)
     if ws:
         cmd = make_packet(PacketType.COMMAND, {"action": CommandType.START_SCREEN_STREAM})
         await ws.send_text(cmd)
+        kf_pkt = make_packet(PacketType.REMOTE_INPUT, {"event": "REQUEST_KEYFRAME"})
+        await ws.send_text(kf_pkt)
         logger.info(f"[{actual_cid}] 뷰어 접속 확인 -> 화면 스트리밍 즉각 시작 명령 전송")
 
     try:
         while True:
             raw = await websocket.receive_text()
             evt_data = json.loads(raw)
+            if evt_data.get("event") == "PING":
+                await websocket.send_text(json.dumps({"event": "PONG", "ts": evt_data.get("ts")}))
+                continue
             # 뷰어의 마우스/터치 이벤트를 클라이언트로 바이패스 전송
             target_ws = get_client_ws(client_id)
             if target_ws:
@@ -1067,7 +1119,7 @@ async def send_command_all(action: str):
 
 @app.post("/api/optimize_memory")
 async def optimize_memory():
-    """윈도우 OS의 전체 프로세스 유휴 캐시 메모리를 안전하게 회수 (EmptyWorkingSet)"""
+    """윈도우 OS의 전체 프로세스 유휴 캐시 메모리를 안전하게 회수 (EmptyWorkingSet) - 타임아웃 및 안전 프로세스 필터 적용"""
     import gc
     import ctypes
     import psutil
@@ -1079,12 +1131,17 @@ async def optimize_memory():
     psapi = ctypes.windll.psapi
     trimmed_count = 0
 
-    for proc in psutil.process_iter(['pid']):
+    # 안전하게 EmptyWorkingSet을 수행할 수 있는 사용자 레벨 프로세스만 타겟팅 (시스템 커널/보안 프로세스 제외)
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    PROCESS_SET_QUOTA = 0x0100
+
+    for proc in psutil.process_iter(['pid', 'name']):
         try:
             pid = proc.info['pid']
-            if pid <= 4:
+            pname = (proc.info.get('name') or '').lower()
+            if pid <= 4 or pname in ['system', 'registry', 'smss.exe', 'csrss.exe', 'wininit.exe', 'services.exe', 'lsass.exe']:
                 continue
-            h_process = kernel32.OpenProcess(0x001F0FFF, False, pid)
+            h_process = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, False, pid)
             if h_process:
                 if psapi.EmptyWorkingSet(h_process):
                     trimmed_count += 1
@@ -1137,25 +1194,18 @@ async def get_tunnel_info():
 # --- 서버 생명주기 (시작/종료 이벤트) ---
 
 
-AUTO_OPTIMIZE_ENABLED = True
-
-def restart_server_process():
-    """1시간 주기 메모리 및 OS 핸들러 완전 반납을 위한 관제 서버 무중단 프로세스 재기동"""
-    import subprocess, sys, os
-    root_dir = PROJECT_ROOT
-    restarter = os.path.join(root_dir, "server", "auto_restart.py")
-    logger.info("⚡ [1시간 주기 서버 재기동] 메모리 및 핸들러 완전 반납을 위해 관제 서버를 재기동합니다...")
-    DETACHED_PROCESS = 0x00000008
-    subprocess.Popen([sys.executable, restarter], cwd=root_dir, creationflags=DETACHED_PROCESS, close_fds=True)
-    os._exit(0)
+AUTO_OPTIMIZE_ENABLED = False
 
 async def auto_optimize_loop():
-    """1시간 주기 메모리/핸들 반납 및 서버 자동 재기동 루프"""
     while True:
-        await asyncio.sleep(3600)  # 1시간 대기 (3600초)
+        await asyncio.sleep(3600)  # 1시간 대기
         if AUTO_OPTIMIZE_ENABLED:
             try:
-                # 1. 메인 데이터 서버 (PC-09) 메모리 최적화 명령 원격 전송
+                await optimize_memory()
+                logger.info("1시간 주기 카운터 PC 자동 메모리 최적화 완료")
+            except Exception as e:
+                pass
+            try:
                 ws = get_client_ws("PC-09")
                 if ws:
                     cmd = make_packet(PacketType.COMMAND, {"action": "OPTIMIZE_MEMORY"})
@@ -1163,19 +1213,6 @@ async def auto_optimize_loop():
                     logger.info("1시간 주기 메인 서버(PC-09) 원격 메모리 최적화 명령 발송")
             except Exception as e:
                 pass
-
-            try:
-                # 2. 카운터 관제 서버 로컬 최적화 선실행
-                await optimize_memory()
-                logger.info("1시간 주기 카운터 PC 메모리 최적화 완료")
-            except Exception as e:
-                pass
-
-            # 3. 누적된 메모리 누수 및 윈도우 OS 핸들러 완전 반납을 위한 서버 자체 프로세스 재기동
-            try:
-                restart_server_process()
-            except Exception as e:
-                logger.error(f"서버 자동 재기동 실패: {e}")
 
 @app.post("/api/toggle_auto_optimize")
 async def toggle_auto_optimize():
@@ -1690,25 +1727,97 @@ async def telegram_alert_loop():
 
 async def notify_tunnel_url_to_telegram():
     import requests
-    logger.info("텔레그램 주소 알림 스레드 시작!")
-    for i in range(60):
-        await asyncio.sleep(2)
-        info = tunnel_manager.get_info()
-        logger.info(f"터널 상태 확인 중... [{i}/60] {info}")
-        if info.get("status") == "ready" and info.get("public_url"):
-            url = info["public_url"]
-            msg = f"""📱 [제우스 모바일 관제소]
-서버가 시작되었습니다! 외부 주소가 발급되었습니다.
+    logger.info("텔레그램 고정 DDNS 주소 알림 발송 시작!")
+    await asyncio.sleep(1)
+    info = tunnel_manager.get_info()
+    url = info.get("public_url") or "http://zeushdd23.iptime.org:8000"
+    msg = (
+        f"📱 [제우스 모바일 관제소]\n"
+        f"서버가 시작되었습니다! (영구 고정 DDNS 주소)\n\n"
+        f"👇 아래 링크를 눌러 모바일 대시보드에 바로 접속하세요:\n"
+        f"{url}/mobile"
+    )
+    if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
+        try:
+            await asyncio.to_thread(
+                requests.post,
+                f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+                json={"chat_id": TELEGRAM_CHAT_ID, "text": msg},
+                timeout=5
+            )
+            logger.info("텔레그램 고정 DDNS 주소 발송 성공")
+        except Exception as e:
+            logger.error(f"발송 실패: {e}")
 
-👇 아래 링크를 눌러 모바일 대시보드에 바로 접속하세요:
-{url}/mobile"""
-            if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
+
+async def morning_health_report_daemon():
+    """매일 아침 09:00 제우스 서버 & 매장 건강 상태 브리핑 발송 데몬"""
+    logger.info("☀️ [모닝 리포트] 매일 아침 09:00 서버 건강 브리핑 데몬 가동")
+    last_sent_date = ""
+
+    while True:
+        try:
+            now = datetime.now()
+            today_str = now.strftime("%Y-%m-%d")
+
+            # 매일 아침 09:00 ~ 09:05 사이 1회 발송
+            if now.hour == 9 and now.minute >= 0 and last_sent_date != today_str:
+                mapping = load_pc_mapping()
+                online_count = 0
+                for p in mapping:
+                    cid = p.get("id")
+                    actual_cid = get_actual_client_id(cid)
+                    if actual_cid in active_clients or cid in active_clients:
+                        online_count += 1
+
+                vm = psutil.virtual_memory()
+                ram_percent = vm.percent
+                ram_used_gb = round(vm.used / (1024**3), 1)
+                ram_total_gb = round(vm.total / (1024**3), 1)
+                cpu_percent = round(psutil.cpu_percent(interval=None), 1)
+
+                from server.pica_counter_controller import get_counter_seat_states
+                c_states = get_counter_seat_states()
+                using_count = sum(1 for s in c_states.values() if s == "USING") if c_states else 0
+
+                sales_block = ""
                 try:
-                    await asyncio.to_thread(requests.post, f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage", json={"chat_id": TELEGRAM_CHAT_ID, "text": msg}, timeout=5)
-                    logger.info("텔레그램 터널 주소 발송 성공")
-                except Exception as e:
-                    logger.error(f"발송 실패: {e}")
-            break
+                    from server.pica_sales_notifier import (
+                        get_today_total_sales,
+                        get_monthly_total_sales,
+                        get_monthly_daily_avg_sales,
+                    )
+                    today_sales = await asyncio.to_thread(get_today_total_sales)
+                    month_sales = await asyncio.to_thread(get_monthly_total_sales, today_sales)
+                    avg_sales, elapsed_days = get_monthly_daily_avg_sales(month_sales)
+                    sales_block = (
+                        f"💵 오늘 현재 매출: {today_sales:,}원\n"
+                        f"📅 이번달 누적 매출: {month_sales:,}원\n"
+                        f"📈 이번달 일평균: {avg_sales:,}원 ({elapsed_days}일 기준)\n"
+                    )
+                except Exception as se:
+                    logger.warning(f"굿모닝 리포트 매출 조회 생략: {se}")
+
+                msg = (
+                    f"☀️ [제우스 굿모닝 리포트]\n"
+                    f"────────────────\n"
+                    f"⏰ 보고 일시: {now.strftime('%Y년 %m월 %d일 %H:%M')}\n"
+                    f"🛡️ 관제 서버 상태: 24시간 정상 가동 중\n"
+                    f"🖥️ PC 연결 현황: {online_count}/{len(mapping)}대 온라인\n"
+                    f"🎮 현재 이용 좌석: {using_count}대 사용 중\n"
+                    f"💻 카운터 CPU: {cpu_percent}% | RAM: {ram_used_gb}GB/{ram_total_gb}GB ({ram_percent}%)\n"
+                    f"{sales_block}"
+                    f"────────────────\n"
+                    f"오늘도 번창하는 하루 되세요, 사장님! 🚀"
+                )
+                await send_telegram_msg(msg)
+                logger.info(f"☀️ 굿모닝 리포트 텔레그램 발송 완료 ({today_str})")
+                last_sent_date = today_str
+
+        except Exception as e:
+            logger.error(f"모닝 리포트 데몬 예외: {e}")
+
+        await asyncio.sleep(30)
 
 
 @app.get("/api/pica/seat_state/{target_id}")

@@ -4,9 +4,12 @@ r"""
 G:\내 드라이브\PROJECT\HDDGOD\client\screen_streamer.py
 """
 import io
+import time
 import base64
+import hashlib
 import logging
 import ctypes
+from ctypes import wintypes
 import threading
 from PIL import Image
 
@@ -26,6 +29,130 @@ except ImportError:
 logger = logging.getLogger("ScreenStreamer")
 _thread_local = threading.local()
 _capture_lock = threading.Lock()
+
+QUALITY_PRESETS = {
+    "low": (960, 42),
+    "medium": (1280, 58),
+    "high": (1600, 75),
+}
+
+# Win32 SendInput 구조체 및 가상 키 매핑 (한글/특수키 100% 무인 입력)
+INPUT_KEYBOARD = 1
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
+ULONG_PTR = ctypes.c_size_t
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [("ki", KEYBDINPUT), ("padding", ctypes.c_byte * 28)]
+
+class INPUT(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("union", _INPUT_UNION)]
+
+class CURSORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hCursor", wintypes.HANDLE),
+        ("ptScreenPos", wintypes.POINT),
+    ]
+
+class GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hwndActive", wintypes.HWND),
+        ("hwndFocus", wintypes.HWND),
+        ("hwndCapture", wintypes.HWND),
+        ("hwndMenuOwner", wintypes.HWND),
+        ("hwndMoveSize", wintypes.HWND),
+        ("hwndCaret", wintypes.HWND),
+        ("rcCaret", wintypes.RECT),
+    ]
+
+_TEXT_CONTROL_CLASSES = ("edit", "richedit", "textbox", "scintilla", "omnibox")
+
+VK_MAP = {
+    "backspace": 0x08, "tab": 0x09, "enter": 0x0D, "return": 0x0D,
+    "shift": 0x10, "ctrl": 0x11, "control": 0x11, "alt": 0x12,
+    "esc": 0x1B, "escape": 0x1B, "space": 0x20,
+    "pageup": 0x21, "pagedown": 0x22, "end": 0x23, "home": 0x24,
+    "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28,
+    "delete": 0x2E, "del": 0x2E,
+    "win": 0x5B, "lwin": 0x5B, "winleft": 0x5B,
+    "f1": 0x70, "f2": 0x71, "f3": 0x72, "f4": 0x73, "f5": 0x74,
+    "f6": 0x75, "f7": 0x76, "f8": 0x77, "f9": 0x78, "f10": 0x79,
+    "f11": 0x7A, "f12": 0x7B,
+}
+
+def _send_unicode_text(text: str) -> bool:
+    """Win32 SendInput KEYEVENTF_UNICODE로 한글/영문/특수문자 직접 주입"""
+    if not text:
+        return True
+    try:
+        user32 = ctypes.windll.user32
+        inputs = []
+        for ch in text:
+            # 줄바꿈은 Enter 키로 처리
+            if ch == "\n":
+                for flags in (0, KEYEVENTF_KEYUP):
+                    inp = INPUT(type=INPUT_KEYBOARD)
+                    inp.union.ki = KEYBDINPUT(wVk=0x0D, wScan=0, dwFlags=flags, time=0, dwExtraInfo=0)
+                    inputs.append(inp)
+                continue
+            code = ord(ch)
+            # BMP 외 문자(이모지 등)는 UTF-16 서로게이트 페어로 분할
+            units = [code] if code <= 0xFFFF else [
+                0xD800 + ((code - 0x10000) >> 10),
+                0xDC00 + ((code - 0x10000) & 0x3FF),
+            ]
+            for u in units:
+                down = INPUT(type=INPUT_KEYBOARD)
+                down.union.ki = KEYBDINPUT(wVk=0, wScan=u, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=0)
+                up = INPUT(type=INPUT_KEYBOARD)
+                up.union.ki = KEYBDINPUT(wVk=0, wScan=u, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
+                inputs.extend([down, up])
+        if not inputs:
+            return True
+        arr = (INPUT * len(inputs))(*inputs)
+        sent = user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
+        return sent > 0
+    except Exception as e:
+        logger.warning(f"유니코드 입력 실패: {e}")
+        return False
+
+def _resolve_vk(key: str) -> int:
+    k = str(key).strip().lower()
+    if k in VK_MAP:
+        return VK_MAP[k]
+    if len(k) == 1 and ("a" <= k <= "z" or "0" <= k <= "9"):
+        return ord(k.upper())
+    return 0
+
+def _send_vk_press(vk: int) -> None:
+    user32 = ctypes.windll.user32
+    user32.keybd_event(vk, 0, 0, 0)
+    user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+
+def _send_vk_hotkey(keys: list) -> bool:
+    vks = [_resolve_vk(k) for k in keys]
+    if not vks or any(v == 0 for v in vks):
+        return False
+    user32 = ctypes.windll.user32
+    for vk in vks:
+        user32.keybd_event(vk, 0, 0, 0)
+    time.sleep(0.02)
+    for vk in reversed(vks):
+        user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+    return True
 
 def ensure_default_desktop():
     """백그라운드/가상 데스크톱 환경에서도 실제 물리 화면(WinSta0\\default 데스크톱)에 스레드를 바인딩"""
@@ -56,9 +183,12 @@ def get_thread_sct():
 class ScreenStreamer:
     """초고속 화면 캡처 및 모바일 터치/마우스 원격 제어 처리기"""
 
-    def __init__(self, target_width: int = 1280, quality: int = 55):
+    def __init__(self, target_width: int = 1600, quality: int = 75):
         self.target_width = target_width
         self.quality = quality
+        self._quality_preset = "high"
+        self._last_frame_hash = None
+        self._last_sent_ts = 0.0
         
         # 윈도우 OS 디스플레이 배율(DPI 125%, 150% 등)에 의한 마우스 좌표 왜곡 100% 방지
         try:
@@ -76,8 +206,53 @@ class ScreenStreamer:
         if self.screen_w <= 0: self.screen_w = 1920
         if self.screen_h <= 0: self.screen_h = 1080
 
-    def capture_frame_base64(self) -> str:
-        """화면을 캡처하여 최적화된 JPEG base64 문자열로 반환"""
+    def set_quality(self, preset: str) -> None:
+        """화질 프리셋(low/medium/high) 변경 및 다음 프레임 강제 전송"""
+        p = str(preset or "medium").lower()
+        if p in QUALITY_PRESETS:
+            self.target_width, self.quality = QUALITY_PRESETS[p]
+            self._quality_preset = p
+            self.reset_frame_cache()
+            logger.info(f"📡 원격 화질 변경: {p} ({self.target_width}px, Q={self.quality})")
+
+    def reset_frame_cache(self) -> None:
+        """정지 화면 스킵 캐시를 초기화하여 다음 캡처에서 즉시 전체 프레임 전송"""
+        self._last_frame_hash = None
+        self._last_sent_ts = 0.0
+
+    def is_text_input_active(self) -> bool:
+        """원격 PC 현재 포커스/커서가 텍스트 입력 필드(I-Beam, 캐럿, Edit 컨트롤)인지 초경량 판별"""
+        ensure_default_desktop()
+        try:
+            user32 = ctypes.windll.user32
+            user32.LoadCursorW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
+            user32.LoadCursorW.restype = wintypes.HANDLE
+            h_ibeam = user32.LoadCursorW(None, ctypes.c_void_p(32513))  # IDC_IBEAM
+
+            ci = CURSORINFO(cbSize=ctypes.sizeof(CURSORINFO))
+            if user32.GetCursorInfo(ctypes.byref(ci)) and h_ibeam and ci.hCursor == h_ibeam:
+                return True
+
+            fg = user32.GetForegroundWindow()
+            if fg:
+                tid = user32.GetWindowThreadProcessId(fg, None)
+                if tid:
+                    gti = GUITHREADINFO(cbSize=ctypes.sizeof(GUITHREADINFO))
+                    if user32.GetGUIThreadInfo(tid, ctypes.byref(gti)):
+                        if gti.hwndCaret or (gti.flags & 1):
+                            return True
+                        if gti.hwndFocus:
+                            cls_buf = ctypes.create_unicode_buffer(128)
+                            user32.GetClassNameW(gti.hwndFocus, cls_buf, 128)
+                            cls_lower = cls_buf.value.lower()
+                            if any(tok in cls_lower for tok in _TEXT_CONTROL_CLASSES):
+                                return True
+            return False
+        except Exception:
+            return False
+
+    def capture_frame_base64(self, force: bool = False) -> str:
+        """화면을 캡처하여 최적화된 JPEG base64 문자열로 반환 (정지 화면 중복 전송 스킵)"""
         ensure_default_desktop()
         with _capture_lock:
             try:
@@ -145,8 +320,17 @@ class ScreenStreamer:
                     new_height = int(float(img.height) * ratio)
                     img = img.resize((self.target_width, new_height), Image.Resampling.BILINEAR)
 
+                # 정지 화면 감지 (64x36 그레이스케일 해시 비교 -> 변화 없으면 최대 1.5초간 전송 생략)
+                now_ts = time.time()
+                thumb = img.resize((64, 36), Image.Resampling.NEAREST).convert("L")
+                frame_hash = hashlib.md5(thumb.tobytes()).digest()
+                if not force and self._last_frame_hash == frame_hash and (now_ts - self._last_sent_ts) < 1.5:
+                    return ""
+
                 buf = io.BytesIO()
                 img.save(buf, format="JPEG", quality=self.quality, optimize=True)
+                self._last_frame_hash = frame_hash
+                self._last_sent_ts = now_ts
                 return base64.b64encode(buf.getvalue()).decode("utf-8")
             except Exception as e:
                 logger.error(f"화면 캡처 실패: {e}")
@@ -188,12 +372,13 @@ class ScreenStreamer:
                     time.sleep(0.015)
                     ctypes.windll.user32.mouse_event(16, 0, 0, 0, 0) # Right Up
                 elif btn == "double":
-                    ctypes.windll.user32.mouse_event(2, 0, 0, 0, 0)
                     time.sleep(0.01)
+                    ctypes.windll.user32.mouse_event(2, 0, 0, 0, 0)
+                    time.sleep(0.02)
                     ctypes.windll.user32.mouse_event(4, 0, 0, 0, 0)
-                    time.sleep(0.01)
+                    time.sleep(0.03)
                     ctypes.windll.user32.mouse_event(2, 0, 0, 0, 0)
-                    time.sleep(0.01)
+                    time.sleep(0.02)
                     ctypes.windll.user32.mouse_event(4, 0, 0, 0, 0)
                 else:
                     time.sleep(0.005)
@@ -205,23 +390,37 @@ class ScreenStreamer:
                 ctypes.windll.user32.SetCursorPos(real_x, real_y)
 
             elif event_type == "WHEEL":
+                if x_ratio > 0 or y_ratio > 0:
+                    ctypes.windll.user32.SetCursorPos(real_x, real_y)
                 delta = int(data.get("delta", 0))
                 ctypes.windll.user32.mouse_event(0x0800, 0, 0, delta, 0) # MOUSEEVENTF_WHEEL
 
             elif event_type == "TEXT":
                 text = data.get("text", "")
-                if HAS_PYAUTOGUI and text:
-                    pyautogui.write(text)
+                if text:
+                    if not _send_unicode_text(text) and HAS_PYAUTOGUI:
+                        pyautogui.write(text)
 
             elif event_type == "KEY":
                 key = data.get("key", "")
-                if HAS_PYAUTOGUI and key:
-                    pyautogui.press(key)
+                if key:
+                    vk = _resolve_vk(key)
+                    if vk:
+                        _send_vk_press(vk)
+                    elif HAS_PYAUTOGUI:
+                        pyautogui.press(key)
 
             elif event_type == "HOTKEY":
                 keys = data.get("keys", [])
-                if HAS_PYAUTOGUI and keys:
-                    pyautogui.hotkey(*keys)
+                if keys:
+                    if not _send_vk_hotkey(keys) and HAS_PYAUTOGUI:
+                        pyautogui.hotkey(*keys)
+
+            elif event_type == "SET_QUALITY":
+                self.set_quality(data.get("preset", "medium"))
+
+            elif event_type == "REQUEST_KEYFRAME":
+                self.reset_frame_cache()
 
         except Exception as e:
             logger.error(f"원격 입력 처리 오류: {e}")

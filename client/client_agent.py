@@ -346,6 +346,7 @@ class ZeusClientAgent:
                     asyncio.create_task(asyncio.to_thread(self.optimize_local_memory))
                 elif action == CommandType.START_SCREEN_STREAM:
                     logger.info("📡 [원격 제어] 화면 스트리밍 가동 명령 수신 -> 캡처 시작!")
+                    self.streamer.reset_frame_cache()
                     self.is_streaming_screen = True
                     # ⚠️ 손님 PC에서 피카 관리자 로그인(Ctrl+Alt+Shift+X) 자동 실행 일체 금지!
                     # 카운터 서버에서 직접 우클릭 제어하므로 손님 PC는 화면 스트리밍만 안전하게 수행합니다.
@@ -376,9 +377,9 @@ class ZeusClientAgent:
                     self.cred_requested = 0
 
             elif p_type == PacketType.REMOTE_INPUT:
-                # 모바일 터치 및 마우스/키보드 입력 제어
+                # 모바일 터치 및 마우스/키보드 입력 제어 (비동기 스레드 분리로 웹소켓 루프 블로킹 방지)
                 evt = data.get("event")
-                self.streamer.handle_remote_input(evt, data)
+                asyncio.create_task(asyncio.to_thread(self.streamer.handle_remote_input, evt, data))
 
     async def run_screen_stream_loop(self, websocket):
         """화면 스트리밍 활성화 시 8 FPS 경량 스트리밍 (하트비트 대역폭 보호)"""
@@ -387,9 +388,11 @@ class ZeusClientAgent:
                 try:
                     b64 = await asyncio.to_thread(self.streamer.capture_frame_base64)
                     if b64:
+                        text_input = await asyncio.to_thread(self.streamer.is_text_input_active)
                         pkt = make_packet(PacketType.SCREEN_FRAME, {
                             "client_id": self.client_id,
-                            "frame": b64
+                            "frame": b64,
+                            "text_input": text_input
                         })
                         await self.safe_send(websocket, pkt)
                 except Exception as e:
@@ -619,15 +622,6 @@ class ZeusClientAgent:
 setlocal enabledelayedexpansion
 
 :: ========================================================
-:: [0] 관리자 권한 자동 승격 (SYSTEM 실행 시 바로 통과)
-:: ========================================================
-net session >nul 2>&1
-if %errorlevel% neq 0 (
-    powershell -NoProfile -Command "Start-Process cmd.exe -ArgumentList '/c', '\"%~f0\"' -Verb RunAs -WindowStyle Hidden"
-    exit /b 0
-)
-
-:: ========================================================
 :: [1] PyInstaller 임시 환경변수 완전 초기화
 :: ========================================================
 set _MEIPASS2=
@@ -649,11 +643,13 @@ ping 127.0.0.1 -n 2 >nul
 :: 잔여 temp 임시 폴더 삭제
 if exist "%~dp0temp" rmdir /s /q "%~dp0temp" >nul 2>&1
 
-:: 새 실행 파일 교체 시도 (최대 30회)
+:: 기존 실행 파일 안전 백업 (교체 실패 시 자동 복구용)
+if exist "%~dp0{current_exe_name}" copy /y "%~dp0{current_exe_name}" "%~dp0{current_exe_name}.bak" >nul 2>&1
+
+:: 새 실행 파일 교체 시도 (최대 30회, 원자적 덮어쓰기)
 set RETRY=0
 :RETRY_MOVE
 if not exist "%~dp0ZeusAgent_new.exe" goto MOVE_VER
-del /f /q "%~dp0{current_exe_name}" >nul 2>&1
 move /y "%~dp0ZeusAgent_new.exe" "%~dp0{current_exe_name}" >nul 2>&1
 if errorlevel 1 (
     set /a RETRY+=1
@@ -661,7 +657,8 @@ if errorlevel 1 (
         ping 127.0.0.1 -n 2 >nul
         goto RETRY_MOVE
     )
-    echo [update.bat] ERROR: {current_exe_name} 교체 실패 >> "%~dp0bat_debug.log"
+    echo [update.bat] ERROR: {current_exe_name} 교체 실패, 백업본 유지 >> "%~dp0bat_debug.log"
+    if not exist "%~dp0{current_exe_name}" if exist "%~dp0{current_exe_name}.bak" copy /y "%~dp0{current_exe_name}.bak" "%~dp0{current_exe_name}" >nul 2>&1
     goto LAUNCH
 )
 
@@ -670,7 +667,10 @@ if exist "%~dp0version_new.txt" move /y "%~dp0version_new.txt" "%~dp0version.txt
 
 :LAUNCH
 ping 127.0.0.1 -n 2 >nul
-start "" /D "%~dp0" "%~dp0{current_exe_name}"
+schtasks /run /tn "ZeusClientAgent" >nul 2>&1
+if errorlevel 1 (
+    start "" /D "%~dp0" "%~dp0{current_exe_name}"
+)
 exit /b 0
 """
                     with open(bat_path, "w", encoding="cp949") as f:

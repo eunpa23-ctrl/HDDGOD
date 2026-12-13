@@ -25,7 +25,7 @@ if BASE_DIR not in sys.path:
 
 from common.config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 from server.pica_counter_controller import get_counter_seat_states
-from server.pica_sales_notifier import get_today_total_sales, capture_and_send_daily_closing, send_telegram_text
+from server.pica_sales_notifier import get_today_total_sales, get_monthly_total_sales, get_monthly_daily_avg_sales, capture_and_send_daily_closing, send_telegram_text
 
 logger = logging.getLogger("TelegramBotDaemon")
 
@@ -42,7 +42,7 @@ class TelegramCommandBot:
         try:
             url = f"https://api.telegram.org/bot{self.bot_token}/sendPhoto"
             with open(photo_path, "rb") as f:
-                requests.post(url, data={"chat_id": self.chat_id, "caption": caption}, files={"photo": f}, timeout=10)
+                requests.post(url, data={"chat_id": self.chat_id, "caption": caption}, files={"photo": f}, timeout=(3.0, 7.0))
         except Exception as e:
             logger.error(f"텔레그램 사진 전송 오류: {e}")
 
@@ -63,19 +63,23 @@ class TelegramCommandBot:
 
         # 1. 매출 / 오늘매출
         if any(k in text for k in ["매출", "오늘매출", "얼마"]):
-            sales = get_today_total_sales()
+            sales = await asyncio.to_thread(get_today_total_sales)
+            month_sales = await asyncio.to_thread(get_monthly_total_sales, sales)
+            avg_sales, elapsed_days = get_monthly_daily_avg_sales(month_sales)
             msg = (
-                f"💵 [제우스 오늘 매출 현황]\n"
+                f"💵 [제우스 매출 현황]\n"
                 f"━━━━━━━━━━━━━━━━━━\n"
                 f"💰 오늘 총매출: {sales:,}원\n"
+                f"📅 이번달 매출: {month_sales:,}원\n"
+                f"📈 이번달 일평균: {avg_sales:,}원 ({elapsed_days}일 기준)\n"
                 f"━━━━━━━━━━━━━━━━━━\n"
                 f"※ 자세한 내역표가 필요하시면 '보고서'라고 입력해 주세요."
             )
-            send_telegram_text(msg)
+            await asyncio.to_thread(send_telegram_text, msg)
 
         # 2. 보고서
         elif "보고서" in text or "마감" in text:
-            send_telegram_text("⏳ 피카 보고서 화면을 확인 중입니다. 잠시만 기다려주세요...")
+            await asyncio.to_thread(send_telegram_text, "⏳ 피카 보고서 화면을 확인 중입니다. 잠시만 기다려주세요...")
             await asyncio.to_thread(capture_and_send_daily_closing)
 
         # 3. 좌석 / 상태
@@ -107,7 +111,102 @@ class TelegramCommandBot:
             send_telegram_text("📸 카운터 실시간 화면을 캡처하여 전송합니다...")
             await asyncio.to_thread(self.capture_screen_and_send)
 
-        # 5. 좌석 원격 제어 (WOL 켜기)
+        # 5. 모바일 접속 주소 / 링크 안내
+        elif any(k in text for k in ["주소", "링크", "모바일", "대쉬보드", "대시보드", "접속"]):
+            msg = (
+                f"📱 [제우스 모바일 관제 고정 주소]\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"👇 아래 링크를 누르면 즉시 접속됩니다:\n"
+                f"http://zeushdd23.iptime.org:8000/mobile\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"💡 서버를 재시작해도 주소가 영구 고정됩니다."
+            )
+            send_telegram_text(msg)
+
+        # 5-1. 넷플릭스 일일 시청 로그 조회 ('넷플', '넷플 어제', '넷플 25' 등)
+        elif "넷플" in text:
+            import json, re
+            from datetime import datetime, timedelta
+            now_dt = datetime.now()
+            target_date = now_dt.strftime("%Y-%m-%d")
+            if "어제" in text:
+                target_date = (now_dt - timedelta(days=1)).strftime("%Y-%m-%d")
+            else:
+                m_full = re.search(r'(\d{4}-\d{2}-\d{2})', text)
+                if m_full:
+                    target_date = m_full.group(1)
+                else:
+                    m_md = re.search(r'(\d{1,2})[-./](\d{1,2})', text)
+                    if m_md:
+                        target_date = f"{now_dt.year}-{int(m_md.group(1)):02d}-{int(m_md.group(2)):02d}"
+                    else:
+                        m_day = re.search(r'(\d{1,2})', text)
+                        if m_day:
+                            d_val = int(m_day.group(1))
+                            if 1 <= d_val <= 31:
+                                target_date = f"{now_dt.strftime('%Y-%m')}-{d_val:02d}"
+
+            base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            json_path = os.path.join(base_dir, "logs", "netflix_history", f"{target_date}.json")
+            if not os.path.exists(json_path):
+                send_telegram_text(f"🎬 [{target_date}] 넷플릭스 시청 기록 파일이 없습니다.")
+                return
+
+            try:
+                with open(json_path, "r", encoding="utf-8") as f:
+                    day_data = json.load(f)
+            except Exception as e:
+                send_telegram_text(f"⚠️ 넷플릭스 기록 읽기 실패: {e}")
+                return
+
+            def _fmt_dur(sec: int) -> str:
+                sec = max(0, int(sec))
+                m = sec // 60
+                h = m // 60
+                rm = m % 60
+                if h > 0:
+                    return f"{h}시간 {rm}분"
+                if m > 0:
+                    return f"{m}분"
+                return f"{sec}초" if sec > 0 else "0분"
+
+            now_ts = time.time()
+            pcs = sorted(day_data.get("pcs", {}).items(), key=lambda x: x[1].get("seat", 99))
+            total_cnt = 0
+            total_sec = 0
+            lines = []
+            for pc_id, info in pcs:
+                cnt = int(info.get("launch_count", 0))
+                sec = int(info.get("total_seconds", 0))
+                active_ts = info.get("active_start_ts")
+                active_str = info.get("active_start_str", "")
+                if active_ts:
+                    sec += max(0, int(now_ts - float(active_ts)))
+                if cnt == 0 and sec == 0:
+                    continue
+                total_cnt += cnt
+                total_sec += sec
+                sess_strs = [f"{s['start'][:5]}~{s['end'][:5]}" for s in info.get("sessions", [])]
+                if active_str:
+                    sess_strs.append(f"{active_str[:5]}~시청중")
+                name = info.get("name", pc_id)
+                lines.append(f"• {name}: {_fmt_dur(sec)} ({cnt}회)")
+                if sess_strs:
+                    lines.append(f"  └ {', '.join(sess_strs)}")
+
+            body = "\n".join(lines) if lines else "📭 해당 날짜에 넷플릭스 시청 기록이 없습니다 (0회 / 0분)."
+            msg = (
+                f"🎬 [제우스 PC방 넷플릭스 시청 기록]\n"
+                f"📅 날짜: {target_date}\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"📊 합계: 총 {total_cnt}회 / {_fmt_dur(total_sec)}\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"{body}\n"
+                f"━━━━━━━━━━━━━━━━━━"
+            )
+            await asyncio.to_thread(send_telegram_text, msg)
+
+        # 6. 좌석 원격 제어 (WOL 켜기)
         elif "켜" in text:
             # 예: '1번 켜', '1번켜', '전체 켜'
             import re
@@ -126,13 +225,15 @@ class TelegramCommandBot:
             else:
                 send_telegram_text("❓ 켜실 좌석 번호를 입력해 주세요. (예: 1번 켜, 전체 켜)")
 
-        # 6. 도움말 / 명령어
+        # 7. 도움말 / 명령어
         else:
             help_msg = (
                 f"🤖 [제우스 관제 텔레그램 명령어 안내]\n"
                 f"━━━━━━━━━━━━━━━━━━\n"
-                f"💬 '매출' : 오늘 총매출 금액 확인\n"
+                f"📱 '주소' : 모바일 대시보드 고정 링크 받기\n"
+                f"💬 '매출' : 오늘/이번달/일평균 매출 확인\n"
                 f"📊 '보고서' : 피카 상세 매출표 캡처 전송\n"
+                f"🎬 '넷플' : 넷플릭스 시청 로그 조회 (오늘/어제/날짜)\n"
                 f"🪑 '좌석' : 1~8번 좌석 이용/대기 상태 확인\n"
                 f"📸 '화면' : 카운터 실시간 화면 캡처 전송\n"
                 f"⚡ '1번 켜' : 해당 PC 원격 부팅 (1~8번, 전체 켜)\n"

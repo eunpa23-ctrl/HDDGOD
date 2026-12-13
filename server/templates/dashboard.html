@@ -124,11 +124,8 @@
             <!-- 4. 넷플릭스 시청 중 -->
             <div class="bg-slate-900 border border-red-800/40 p-4 rounded-xl flex items-center justify-between">
                 <div>
-                    <p class="text-xs text-slate-400 font-semibold mb-1">넷플릭스 (오늘 누적 / 시청중)</p>
-                    <div class="flex items-baseline gap-2">
-                        <span id="stat-netflix-count" class="text-2xl font-black text-red-500 font-mono">0회</span>
-                        <span id="stat-netflix" class="text-sm font-bold text-slate-400 font-mono">(0대 시청중)</span>
-                    </div>
+                    <p class="text-xs text-slate-400 font-semibold mb-1">넷플릭스 시청 중</p>
+                    <p id="stat-netflix" class="text-2xl font-black text-red-500">0 대</p>
                 </div>
                 <div class="w-10 h-10 bg-red-950/60 text-red-500 border border-red-700/40 rounded-lg flex items-center justify-center"><i class="fa-solid fa-play"></i></div>
             </div>
@@ -711,37 +708,19 @@
 
         let pcList = Array.isArray(initialServerData) && initialServerData.length > 0 ? initialServerData : [];
 
-        // 서버에 저장된 최신 매핑 정보 비동기 동기화 (모바일 대시보드와 동일 기준 적용)
-        async function loadSavedMapping() {
-            try {
-                const res = await fetch('/api/get_mapping');
-                const data = await res.json();
-                if (data && Array.isArray(data) && data.length > 0) {
-                    data.forEach(newPc => {
-                        const existing = pcList.find(p => p.id === newPc.id);
-                        if (existing) {
-                            newPc.status = (existing.status === 'ONLINE' ? 'ONLINE' : (newPc.status || 'OFFLINE'));
-                            newPc.pica = newPc.pica || existing.pica || 'UNKNOWN';
-                            newPc.netflix = existing.netflix || newPc.netflix || 'CLOSED';
-                            newPc.version = existing.version || newPc.version || '';
-                        }
-                    });
+        // 데이터가 비어있을 경우 서버 API에서 동기화
+        if (pcList.length === 0) {
+            fetch('/api/get_mapping')
+                .then(r => r.json())
+                .then(data => {
                     pcList = data;
-                    if (Object.keys(latestLiveClients).length > 0) {
-                        updateFullState(latestLiveClients, latestFullState);
-                    } else {
-                        renderGrid();
-                        updateTotalStat();
-                    }
+                    renderGrid();
                     renderMappingTable();
-                }
-            } catch(e) {
-                console.error('Mapping fetch failed:', e);
-            }
+                    updateTotalStat();
+                });
         }
-        loadSavedMapping();
 
-        function updateTotalStat(fullData = null) {
+        function updateTotalStat() {
             const guestPcs = pcList.filter(p => !p.is_server && p.seat !== 9);
             const el = document.getElementById('stat-total');
             if (el) el.innerText = `${guestPcs.length} 대`;
@@ -772,12 +751,7 @@
             const elOff = document.getElementById('stat-offline');
             if (elOff) elOff.innerText = `${guestPcs.length - onlineCount} 대`;
             const elNf = document.getElementById('stat-netflix');
-            if (elNf) elNf.innerText = `(${netflixCount}대 시청중)`;
-            const elNfCount = document.getElementById('stat-netflix-count');
-            const targetData = fullData || latestFullState;
-            if (elNfCount && targetData && targetData.netflix_launch_count !== undefined) {
-                elNfCount.innerText = `${targetData.netflix_launch_count}회`;
-            }
+            if (elNf) elNf.innerText = `${netflixCount} 대`;
         }
 
         
@@ -867,95 +841,49 @@
         }
 
         // 웹소켓 연결
-        let dashSocket = null;
-        let reconnectTimer = null;
+        const wsProtocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const socket = new WebSocket(`${wsProtocol}//${location.host}/ws/dashboard`);
+
         let latestLiveClients = {};
-        let latestFullState = null;
 
-        function connectDashboardWs() {
-            if (dashSocket && (dashSocket.readyState === WebSocket.OPEN || dashSocket.readyState === WebSocket.CONNECTING)) {
-                return;
-            }
-            const wsProtocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-            dashSocket = new WebSocket(`${wsProtocol}//${location.host}/ws/dashboard`);
+        socket.onmessage = (event) => {
+            const data = JSON.parse(event.data);
+            if (data.type === 'FULL_STATE') {
+                latestLiveClients = data.clients || {};
+                updateFullState(latestLiveClients);
+                if (data.server_ram_mb !== undefined) {
+                    const srvRamEl = document.getElementById('server-ram');
+                    if (srvRamEl) srvRamEl.innerText = '(' + data.server_ram_mb + 'MB)';
+                }
+                if (data.auto_optimize !== undefined) {
+                    updateAutoOptimizeUI(data.auto_optimize);
+                }
 
-            dashSocket.onopen = function() {
-                console.log("대시보드 실시간 WebSocket 연결 성공");
-            };
-
-            dashSocket.onmessage = function(event) {
-                try {
-                    const data = JSON.parse(event.data);
-                    if (data.type === 'log') {
-                        if (typeof handleLogMessage === 'function') handleLogMessage(data);
-                        return;
+                
+                if (data.cpu !== undefined) {
+                    const cpuEl = document.getElementById('sys-cpu');
+                    const ramEl = document.getElementById('sys-ram');
+                    if (cpuEl) {
+                        cpuEl.innerText = data.cpu + '%';
+                        cpuEl.className = `w-8 text-right ${data.cpu >= 80 ? 'text-rose-400 font-bold' : 'text-white'}`;
                     }
-                    if (data.type === 'FULL_STATE') {
-                        latestFullState = data;
-                        latestLiveClients = data.clients || {};
-                        updateFullState(latestLiveClients, data);
-
-                        if (data.server_ram_mb !== undefined) {
-                            const srvRamEl = document.getElementById('server-ram');
-                            if (srvRamEl) srvRamEl.innerText = '(' + data.server_ram_mb + 'MB)';
-                        }
-                        if (data.auto_optimize !== undefined) {
-                            updateAutoOptimizeUI(data.auto_optimize);
-                        }
-
-                        if (data.cpu !== undefined) {
-                            const cpuEl = document.getElementById('sys-cpu');
-                            const ramEl = document.getElementById('sys-ram');
-                            if (cpuEl) {
-                                cpuEl.innerText = data.cpu + '%';
-                                cpuEl.className = `w-8 text-right ${data.cpu >= 80 ? 'text-rose-400 font-bold' : 'text-white'}`;
-                            }
-                            if (ramEl) {
-                                ramEl.innerText = data.ram + '%';
-                                ramEl.className = `w-8 text-right ${data.ram >= 80 ? 'text-rose-400 font-bold' : 'text-white'}`;
-                            }
-                            const card100Cpu = document.getElementById('card-srv100-cpu');
-                            const card100Ram = document.getElementById('card-srv100-ram');
-                            if (card100Cpu) card100Cpu.innerText = data.cpu + '%';
-                            if (card100Ram) card100Ram.innerText = data.ram + '%';
-                        }
-                        if (data.server_ram_mb !== undefined) {
-                            const card100Mb = document.getElementById('card-srv100-ram-mb');
-                            if (card100Mb) card100Mb.innerText = data.server_ram_mb + ' MB';
-                        }
+                    if (ramEl) {
+                        ramEl.innerText = data.ram + '%';
+                        ramEl.className = `w-8 text-right ${data.ram >= 80 ? 'text-rose-400 font-bold' : 'text-white'}`;
                     }
-                } catch(e) {
-                    console.error("웹소켓 메시지 파싱 오류:", e);
+                    const card100Cpu = document.getElementById('card-srv100-cpu');
+                    const card100Ram = document.getElementById('card-srv100-ram');
+                    if (card100Cpu) card100Cpu.innerText = data.cpu + '%';
+                    if (card100Ram) card100Ram.innerText = data.ram + '%';
                 }
-            };
-
-            dashSocket.onclose = function() {
-                console.warn("대시보드 소켓 끊김 -> 2초 후 자동 재연결");
-                if (!reconnectTimer) {
-                    reconnectTimer = setTimeout(() => {
-                        reconnectTimer = null;
-                        connectDashboardWs();
-                    }, 2000);
+                if (data.server_ram_mb !== undefined) {
+                    const card100Mb = document.getElementById('card-srv100-ram-mb');
+                    if (card100Mb) card100Mb.innerText = data.server_ram_mb + ' MB';
                 }
-            };
-
-            dashSocket.onerror = function() {
-                try { dashSocket.close(); } catch(e) {}
-            };
-        }
-
-        connectDashboardWs();
-
-        document.addEventListener('visibilitychange', () => {
-            if (document.visibilityState === 'visible') {
-                if (!dashSocket || dashSocket.readyState === WebSocket.CLOSED || dashSocket.readyState === WebSocket.CLOSING) {
-                    connectDashboardWs();
-                }
-                loadSavedMapping();
             }
-        });
+        };
 
-        function updateFullState(clientsData, fullData = null) {
+        function updateFullState(clientsData) {
             let onlineCount = 0;
             let protectedCount = 0;
             let netflixCount = 0;
@@ -963,10 +891,11 @@
             let guestIdleCount = 0;
 
             pcList.forEach(pc => {
+                // 1순위: PC ID 일치
+                let live = clientsData[pc.id];
 
-                // ⚡ 1순위: IP 주소 일치 (매장 방 고유 고정 IP 기준 절대 매핑)
-                let live = null;
-                if (pc.ip) {
+                // 2순위: IP 주소 일치
+                if (!live) {
                     for (const cid in clientsData) {
                         const c = clientsData[cid];
                         if (c.ip && c.ip === pc.ip) {
@@ -976,7 +905,7 @@
                     }
                 }
 
-                // 2순위: MAC 주소 일치
+                // 3순위: MAC 주소 일치
                 if (!live && pc.mac && pc.mac !== '00:00:00:00:00:00') {
                     for (const cid in clientsData) {
                         const c = clientsData[cid];
@@ -987,13 +916,10 @@
                     }
                 }
 
-                // 3순위: PC ID 고유 식별자 일치 (예: PC-01)
-                if (!live && pc.id && clientsData[pc.id]) {
-                    const c = clientsData[pc.id];
-                    // 만약 IP가 지정된 클라이언트인데 IP가 다르면 오매핑 방지
-                    if (!pc.ip || !c.ip || pc.ip === c.ip) {
-                        live = c;
-                    }
+                // 4순위: 로컬 테스트 모드 (단일 클라이언트 연결 시 1번 PC에 매핑)
+                if (!live && pc.seat === 1 && Object.keys(clientsData).length > 0) {
+                    const ckeys = Object.keys(clientsData);
+                    live = clientsData[ckeys[0]];
                 }
 
                 if (live && live.status === 'ONLINE') {
@@ -1065,11 +991,7 @@
             const elOff = document.getElementById('stat-offline');
             if (elOff) elOff.innerText = `${guestPcs.length - onlineCount} 대`;
             const elNf = document.getElementById('stat-netflix');
-            if (elNf) elNf.innerText = `(${netflixCount}대 시청중)`;
-            const elNfCount = document.getElementById('stat-netflix-count');
-            if (elNfCount && fullData && fullData.netflix_launch_count !== undefined) {
-                elNfCount.innerText = `${fullData.netflix_launch_count}회`;
-            }
+            if (elNf) elNf.innerText = `${netflixCount} 대`;
 
             renderGrid();
         }
@@ -1773,7 +1695,15 @@
             }
         }
 
-        // WebSocket 로그 메시지는 상단 dashSocket.onmessage 에서 직접 handleLogMessage(data)로 전달됩니다.
+        // 기존 ws 메시지 처리에 로그 핸들러 연결 (ws는 이미 위에서 정의됨)
+        const _origOnMsg = ws.onmessage;
+        ws.onmessage = function(event) {
+            try {
+                const data = JSON.parse(event.data);
+                if (data.type === 'log') { handleLogMessage(data); return; }
+            } catch(e) {}
+            if (_origOnMsg) _origOnMsg.call(this, event);
+        };
 
         if (logBox) {
             logBox.addEventListener('scroll', () => {

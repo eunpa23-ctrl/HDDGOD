@@ -7,7 +7,7 @@
     <script src="https://cdn.tailwindcss.com"></script>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <style>
-        body, html { margin: 0; padding: 0; overflow: hidden; background: #000; touch-action: none; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+        body, html { position: fixed; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0; overflow: hidden; background: #000; touch-action: none; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
         
         #viewport-wrapper {
             position: absolute;
@@ -52,23 +52,44 @@
             0% { opacity: 1; transform: translate(-50%, -50%) scale(1.4); }
             100% { opacity: 0; transform: translate(-50%, -50%) scale(0.6); }
         }
+
+        /* 트랙패드 모드 가상 마우스 커서 */
+        #virtual-cursor {
+            position: absolute;
+            width: 22px;
+            height: 22px;
+            pointer-events: none;
+            z-index: 45;
+            transform: translate(-2px, -2px);
+            filter: drop-shadow(0 2px 4px rgba(0,0,0,0.85));
+            display: none;
+        }
+        #virtual-cursor.dragging {
+            filter: drop-shadow(0 0 8px rgba(56,189,248,0.95));
+        }
     </style>
 </head>
 <body class="flex flex-col h-screen w-full max-w-full overflow-hidden select-none bg-black">
     <!-- 상단 툴바 -->
     <div class="h-[50px] w-full max-w-full bg-slate-900 border-b border-slate-800 flex items-center justify-between px-2 sm:px-4 text-xs text-white z-20 shrink-0">
-        <div class="font-bold flex items-center gap-1.5 sm:gap-2 shrink-0">
-            <span id="status-dot" class="w-2.5 h-2.5 rounded-full {{ 'bg-emerald-500 animate-pulse' if is_online else 'bg-rose-500' }}"></span>
-            <div class="flex items-center gap-1.5">
-                <span class="text-xs sm:text-sm font-extrabold text-white whitespace-nowrap">{{ client_name }}</span>
+        <div class="font-bold flex items-center gap-1.5 sm:gap-2 shrink-0 min-w-0">
+            <span id="status-dot" class="w-2.5 h-2.5 rounded-full {{ 'bg-emerald-500 animate-pulse' if is_online else 'bg-rose-500' }} shrink-0"></span>
+            <div class="flex items-center gap-1.5 min-w-0">
+                <span class="text-xs sm:text-sm font-extrabold text-white whitespace-nowrap truncate">{{ client_name }}</span>
                 <span class="hidden sm:inline text-[10px] text-sky-400 font-mono bg-sky-950 px-1.5 py-0.5 rounded border border-sky-800/40">{{ client_ip if client_ip else '' }}</span>
+                <span id="perf-badge" class="hidden md:inline-flex items-center gap-1 text-[10px] font-mono text-slate-300 bg-slate-800 px-1.5 py-0.5 rounded border border-slate-700">0 FPS · --ms</span>
             </div>
         </div>
 
         <div class="flex items-center gap-1 sm:gap-2 shrink-0">
             <!-- 화면 크기 초기화 -->
-            <button onclick="resetZoom()" class="px-2.5 py-1.5 bg-slate-700 hover:bg-slate-600 rounded font-semibold transition flex items-center gap-1 text-[11px]" title="화면 크기 맞춤">
+            <button onclick="resetZoom()" class="px-2 sm:px-2.5 py-1.5 bg-slate-700 hover:bg-slate-600 rounded font-semibold transition flex items-center gap-1 text-[11px]" title="화면 크기 맞춤">
                 <i class="fa-solid fa-expand"></i> <span class="hidden sm:inline">화면맞춤</span>
+            </button>
+
+            <!-- 전체화면 -->
+            <button onclick="toggleFullscreen()" class="px-2 py-1.5 bg-slate-700 hover:bg-slate-600 rounded font-semibold transition flex items-center gap-1 text-[11px]" title="전체화면 전환">
+                <i id="fs-icon" class="fa-solid fa-up-right-and-down-left-from-center"></i>
             </button>
 
             {% if not is_server %}
@@ -105,6 +126,20 @@
 
     <!-- 메인 터치/화면 컨테이너 -->
     <div id="touch-container" class="flex-1 relative bg-black overflow-hidden w-full max-w-full h-full min-w-0 touch-none select-none">
+
+        <!-- 재연결 알림 배너 -->
+        <div id="reconnect-banner" class="hidden absolute top-3 left-1/2 -translate-x-1/2 z-40 px-3 py-1.5 rounded-full bg-rose-950/95 border border-rose-500/70 text-rose-200 text-xs font-bold flex items-center gap-2 shadow-xl">
+            <i class="fa-solid fa-plug-circle-exclamation text-rose-400 animate-pulse"></i>
+            <span>연결 끊김 · 자동 재연결 중...</span>
+            <button onclick="connectWebSocket()" class="px-2 py-0.5 bg-rose-700 hover:bg-rose-600 rounded text-[10px] text-white">지금 연결</button>
+        </div>
+
+        <!-- 트랙패드 모드 가상 커서 -->
+        <div id="virtual-cursor">
+            <svg viewBox="0 0 24 24" class="w-full h-full">
+                <path d="M3 2 L3 20 L8 15 L12 22 L15 20.5 L11 13.5 L18 13.5 Z" fill="#ffffff" stroke="#0f172a" stroke-width="1.8" stroke-linejoin="round"/>
+            </svg>
+        </div>
         
         <!-- 로딩 / 오프라인 인디케이터 -->
         <div id="loading-overlay" class="absolute inset-0 flex flex-col items-center justify-center bg-slate-950/95 text-slate-300 gap-3 z-30">
@@ -129,6 +164,56 @@
         </div>
     </div>
 
+    <!-- 자동 실시간 키보드 입력용 숨김 IME 입력기 (모바일 자동 팝업 & 실시간 타이핑) -->
+    <input id="auto-ime-input" type="text" inputmode="text" tabindex="-1" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
+        style="position:fixed; top:0; left:0; width:1px; height:1px; opacity:0.001; caret-color:transparent; font-size:16px; border:0; padding:0; pointer-events:none; z-index:-1;" />
+
+    <!-- 하단 접이식 상용급 플로팅 컨트롤 바 -->
+    <div id="control-dock" class="fixed bottom-3 left-1/2 -translate-x-1/2 z-40 flex flex-col items-center gap-2 max-w-[96vw]">
+        <!-- 모바일 OS 비동기 포커스 차단 시 1탭 폴백 배너 -->
+        <button id="ime-fallback-bar" onclick="activateAutoKeyboard()" class="hidden px-3.5 py-1.5 rounded-full bg-sky-600/95 hover:bg-sky-500 text-white text-xs font-bold shadow-2xl border border-sky-400/70 flex items-center gap-1.5 animate-bounce">
+            <i class="fa-solid fa-keyboard"></i>
+            <span>텍스트 입력창 감지됨 · 여기를 탭해 입력</span>
+        </button>
+
+        <!-- 특수키 퀵바 (필요 시에만 열기) -->
+        <div id="special-keys-panel" class="hidden w-[92vw] sm:w-[440px] bg-slate-900/95 backdrop-blur-md border border-slate-700/80 rounded-2xl p-2 shadow-2xl flex flex-wrap items-center justify-center gap-1 text-[11px]">
+            <button onclick="sendKey('escape')" class="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg border border-slate-700">Esc</button>
+            <button onclick="sendKey('tab')" class="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg border border-slate-700">Tab</button>
+            <button onclick="sendKey('enter')" class="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg border border-slate-700">Enter</button>
+            <button onclick="sendKey('backspace')" class="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg border border-slate-700">Back</button>
+            <button onclick="sendKey('win')" class="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg border border-slate-700">Win</button>
+            <button onclick="sendHotkey(['alt','tab'])" class="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg border border-slate-700">Alt+Tab</button>
+            <button onclick="sendHotkey(['ctrl','c'])" class="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg border border-slate-700">복사</button>
+            <button onclick="sendHotkey(['ctrl','v'])" class="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg border border-slate-700">붙여넣기</button>
+            <button onclick="sendHotkey(['ctrl','shift','escape'])" class="px-2 py-1 bg-amber-950/80 hover:bg-amber-900 text-amber-200 rounded-lg border border-amber-700/60">작업관리자</button>
+            <button onclick="sendKey('f5')" class="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg border border-slate-700">F5</button>
+        </div>
+
+        <!-- 트랙패드 모드 전용 마우스 버튼 바 -->
+        <div id="trackpad-actions" class="hidden bg-slate-900/95 backdrop-blur-md border border-sky-700/60 rounded-full px-2 py-1 shadow-xl flex items-center gap-1.5 text-[11px] font-bold text-white">
+            <button onclick="trackpadClick('left')" class="px-3 py-1 bg-sky-600 hover:bg-sky-500 rounded-full">좌클릭</button>
+            <button onclick="trackpadClick('right')" class="px-3 py-1 bg-amber-600 hover:bg-amber-500 rounded-full">우클릭</button>
+            <button onclick="trackpadClick('double')" class="px-3 py-1 bg-indigo-600 hover:bg-indigo-500 rounded-full">더블클릭</button>
+            <button id="drag-lock-btn" onclick="toggleDragLock()" class="px-3 py-1 bg-slate-700 hover:bg-slate-600 rounded-full">드래그: OFF</button>
+        </div>
+
+        <!-- 메인 컨트롤 독 -->
+        <div class="bg-slate-900/90 backdrop-blur-md border border-slate-700/80 rounded-full px-2 py-1.5 shadow-2xl flex items-center gap-1 sm:gap-1.5 text-[11px] font-bold text-white">
+            <button id="dock-toggle-btn" onclick="toggleDockCollapse()" class="w-7 h-7 rounded-full bg-slate-800 hover:bg-slate-700 flex items-center justify-center text-slate-300" title="컨트롤 바 접기/펼치기">
+                <i id="dock-toggle-icon" class="fa-solid fa-chevron-down text-[10px]"></i>
+            </button>
+            <div id="dock-items" class="flex items-center gap-1 sm:gap-1.5">
+                <button id="mode-btn" onclick="toggleInputMode()" class="px-2.5 py-1.5 rounded-full bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 flex items-center gap-1">
+                    <i class="fa-solid fa-hand-pointer"></i> <span id="mode-label">직접터치</span>
+                </button>
+                <button id="special-keys-btn" onclick="toggleSpecialKeysPanel()" class="px-2.5 py-1.5 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 flex items-center gap-1" title="특수키 퀵바">
+                    <i class="fa-solid fa-bolt"></i> <span class="hidden sm:inline">특수키</span>
+                </button>
+            </div>
+        </div>
+    </div>
+
     <script>
         const clientId = "{{ client_id }}";
         const actualClientId = "{{ actual_client_id }}" || clientId;
@@ -139,6 +224,19 @@
         const img = document.getElementById('stream-img');
         const overlay = document.getElementById('loading-overlay');
         const statusDot = document.getElementById('status-dot');
+        const reconnectBanner = document.getElementById('reconnect-banner');
+        const perfBadge = document.getElementById('perf-badge');
+        const virtualCursor = document.getElementById('virtual-cursor');
+
+        let frameCount = 0;
+        let lastRttMs = null;
+        setInterval(() => {
+            if (perfBadge) {
+                const rttTxt = lastRttMs !== null ? `${lastRttMs}ms` : '--ms';
+                perfBadge.textContent = `${frameCount} FPS · ${rttTxt}`;
+            }
+            frameCount = 0;
+        }, 1000);
 
         const wsProtocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
         let ws = null;
@@ -159,12 +257,15 @@
             ws.onopen = () => {
                 console.log('[Remote] Connected');
                 if (statusDot) statusDot.className = 'w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse';
+                if (reconnectBanner) reconnectBanner.classList.add('hidden');
                 if (wsPingTimer) clearInterval(wsPingTimer);
+                ws.send(JSON.stringify({ event: 'SET_QUALITY', preset: 'high' }));
+                ws.send(JSON.stringify({ event: 'PING', ts: Date.now() }));
                 wsPingTimer = setInterval(() => {
                     if (ws && ws.readyState === WebSocket.OPEN) {
-                        ws.send(JSON.stringify({ event: 'PING' }));
+                        ws.send(JSON.stringify({ event: 'PING', ts: Date.now() }));
                     }
-                }, 5000);
+                }, 3000);
             };
 
             ws.onmessage = (e) => {
@@ -177,12 +278,23 @@
                     let frameData = "";
                     if (e.data.startsWith('{')) {
                         const parsed = JSON.parse(e.data);
-                        if (parsed.event === 'PONG') return;
+                        if (parsed.event === 'PONG') {
+                            if (parsed.ts) lastRttMs = Math.max(1, Date.now() - parsed.ts);
+                            return;
+                        }
+                        if (parsed.event === 'TEXT_FOCUS') {
+                            handleRemoteTextFocus(Boolean(parsed.active), Boolean(parsed.from_click));
+                            return;
+                        }
+                        if (typeof parsed.text_input === 'boolean') {
+                            handleRemoteTextFocus(parsed.text_input, false);
+                        }
                         frameData = parsed.frame || parsed.image || "";
                     } else {
                         frameData = e.data;
                     }
                     if (!frameData) return;
+                    frameCount++;
 
                     const fullSrc = "data:image/jpeg;base64," + frameData;
                     if (!isRendering) {
@@ -203,6 +315,7 @@
             ws.onclose = () => {
                 console.log('[Remote WS Closed] 1초 후 자동 재연결...');
                 if (statusDot) statusDot.className = 'w-2.5 h-2.5 rounded-full bg-slate-600';
+                if (firstFrameReceived && reconnectBanner) reconnectBanner.classList.remove('hidden');
                 if (wsPingTimer) clearInterval(wsPingTimer);
                 scheduleReconnect();
             };
@@ -225,9 +338,12 @@
         let panX = 0;
         let panY = 0;
         let baseScale = 1.0;
+        let lastTapRatioY = 0.5;
+        let autoKeyboardPanShift = 0;
 
         function updateTransform() {
             wrapper.style.transform = `translate(${panX}px, ${panY}px) scale(${scale})`;
+            updateVirtualCursorPos();
         }
 
         function fitToContainer() {
@@ -236,6 +352,7 @@
             const ch = container.clientHeight;
             if (cw === 0 || ch === 0) return;
 
+            autoKeyboardPanShift = 0;
             const scaleX = cw / imgNaturalW;
             const scaleY = ch / imgNaturalH;
             baseScale = Math.min(scaleX, scaleY);
@@ -253,7 +370,22 @@
         }
 
         window.resetZoom = fitToContainer;
-        window.addEventListener('resize', fitToContainer);
+        let lastWindowWidth = window.innerWidth;
+        window.addEventListener('resize', () => {
+            const curW = window.innerWidth;
+            const widthUnchanged = Math.abs(curW - lastWindowWidth) < 20;
+            const mobile = (typeof isMobileDevice !== 'undefined') && isMobileDevice;
+            const kbdOpen = (typeof isVirtualKeyboardLikelyOpen === 'function') && isVirtualKeyboardLikelyOpen();
+            // 모바일 가상 키보드 팝업/닫힘에 의한 세로 리사이즈 시에는 확대 배율(scale) 및 위치 100% 유지
+            if ((mobile && widthUnchanged) || kbdOpen) {
+                return;
+            }
+            lastWindowWidth = curW;
+            if (typeof baselineViewportH !== 'undefined') {
+                baselineViewportH = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+            }
+            fitToContainer();
+        });
 
         let isRendering = false;
         let pendingFrameSrc = null;
@@ -313,6 +445,253 @@
             container.appendChild(marker);
             setTimeout(() => marker.remove(), 1000);
         }
+
+        // --- 상용급 트랙패드 모드 & 컨트롤 독 상태 ---
+        let inputMode = 'touch'; // 'touch' | 'trackpad'
+        let cursorRatioX = 0.5;
+        let cursorRatioY = 0.5;
+        let tpPrevX = 0, tpPrevY = 0;
+        let tpMoved = false;
+        let lastMoveSentAt = 0;
+        let isDragLocked = false;
+        let lastTapAt = 0;
+
+        function updateVirtualCursorPos() {
+            if (!virtualCursor || inputMode !== 'trackpad') return;
+            const screenX = panX + cursorRatioX * imgNaturalW * scale;
+            const screenY = panY + cursorRatioY * imgNaturalH * scale;
+            virtualCursor.style.left = `${screenX}px`;
+            virtualCursor.style.top = `${screenY}px`;
+            virtualCursor.style.display = 'block';
+        }
+
+        window.toggleInputMode = function() {
+            inputMode = inputMode === 'touch' ? 'trackpad' : 'touch';
+            const modeLabel = document.getElementById('mode-label');
+            const modeBtn = document.getElementById('mode-btn');
+            const tpBar = document.getElementById('trackpad-actions');
+            if (inputMode === 'trackpad') {
+                if (modeLabel) modeLabel.textContent = '트랙패드';
+                if (modeBtn) modeBtn.className = 'px-2.5 py-1.5 rounded-full bg-sky-600 text-white border border-sky-400 flex items-center gap-1';
+                if (tpBar) tpBar.classList.remove('hidden');
+                updateVirtualCursorPos();
+                sendEvent('MOVE', cursorRatioX, cursorRatioY);
+            } else {
+                if (isDragLocked) toggleDragLock();
+                if (modeLabel) modeLabel.textContent = '직접터치';
+                if (modeBtn) modeBtn.className = 'px-2.5 py-1.5 rounded-full bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 flex items-center gap-1';
+                if (tpBar) tpBar.classList.add('hidden');
+                if (virtualCursor) virtualCursor.style.display = 'none';
+            }
+        };
+
+        window.trackpadClick = function(btn) {
+            lastTapRatioY = cursorRatioY;
+            sendEvent('CLICK', cursorRatioX, cursorRatioY, { button: btn });
+            const cRect = container.getBoundingClientRect();
+            const sx = cRect.left + panX + cursorRatioX * imgNaturalW * scale;
+            const sy = cRect.top + panY + cursorRatioY * imgNaturalH * scale;
+            showHitMarker(sx, sy, btn === 'right');
+            if (btn === 'left' && isMobileDevice && remoteTextInputActive && autoImeInput) {
+                try { autoImeInput.focus({ preventScroll: true }); } catch (err) {}
+            }
+        };
+
+        window.toggleDragLock = function() {
+            isDragLocked = !isDragLocked;
+            const btn = document.getElementById('drag-lock-btn');
+            if (isDragLocked) {
+                sendEvent('MOUSE_DOWN', cursorRatioX, cursorRatioY, { button: 'left' });
+                if (btn) {
+                    btn.textContent = '드래그: ON';
+                    btn.className = 'px-3 py-1 bg-rose-600 hover:bg-rose-500 rounded-full animate-pulse';
+                }
+                if (virtualCursor) virtualCursor.classList.add('dragging');
+            } else {
+                sendEvent('MOUSE_UP', cursorRatioX, cursorRatioY, { button: 'left' });
+                if (btn) {
+                    btn.textContent = '드래그: OFF';
+                    btn.className = 'px-3 py-1 bg-slate-700 hover:bg-slate-600 rounded-full';
+                }
+                if (virtualCursor) virtualCursor.classList.remove('dragging');
+            }
+        };
+
+        window.toggleSpecialKeysPanel = function() {
+            const panel = document.getElementById('special-keys-panel');
+            const btn = document.getElementById('special-keys-btn');
+            if (!panel) return;
+            const isHidden = panel.classList.contains('hidden');
+            panel.classList.toggle('hidden', !isHidden);
+            if (btn) {
+                btn.className = isHidden
+                    ? 'px-2.5 py-1.5 rounded-full bg-indigo-600 text-white border border-indigo-400 flex items-center gap-1'
+                    : 'px-2.5 py-1.5 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 flex items-center gap-1';
+            }
+        };
+
+        window.toggleDockCollapse = function() {
+            const items = document.getElementById('dock-items');
+            const icon = document.getElementById('dock-toggle-icon');
+            const tpBar = document.getElementById('trackpad-actions');
+            const skPanel = document.getElementById('special-keys-panel');
+            if (!items) return;
+            const collapsed = items.classList.toggle('hidden');
+            if (collapsed) {
+                if (tpBar) tpBar.classList.add('hidden');
+                if (skPanel) skPanel.classList.add('hidden');
+                if (icon) icon.className = 'fa-solid fa-chevron-up text-[10px]';
+            } else {
+                if (inputMode === 'trackpad' && tpBar) tpBar.classList.remove('hidden');
+                if (icon) icon.className = 'fa-solid fa-chevron-down text-[10px]';
+            }
+        };
+
+        // --- 자동 텍스트 필드 감지 + 실시간 모바일/데스크톱 IME 입력기 ---
+        const autoImeInput = document.getElementById('auto-ime-input');
+        const imeFallbackBar = document.getElementById('ime-fallback-bar');
+        const isMobileDevice = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || ('ontouchstart' in window && navigator.maxTouchPoints > 0);
+        let remoteTextInputActive = false;
+        let isImeComposing = false;
+        let baselineViewportH = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+
+        function isVirtualKeyboardLikelyOpen() {
+            if (!window.visualViewport) return document.activeElement === autoImeInput;
+            return (baselineViewportH - window.visualViewport.height) > 120;
+        }
+
+        const controlDock = document.getElementById('control-dock');
+        let lastDirectTapTime = 0;
+        let lastDirectTapX = 0;
+        let lastDirectTapY = 0;
+        let lastDirectTapPos = null;
+
+        function lockViewportScroll() {
+            if (window.scrollX !== 0 || window.scrollY !== 0) {
+                window.scrollTo(0, 0);
+            }
+        }
+
+        if (window.visualViewport) {
+            window.visualViewport.addEventListener('scroll', lockViewportScroll);
+            window.visualViewport.addEventListener('resize', () => {
+                if (window.visualViewport.height > baselineViewportH) {
+                    baselineViewportH = window.visualViewport.height;
+                }
+                const kbdHeight = Math.max(0, baselineViewportH - window.visualViewport.height);
+                if (kbdHeight > 120) {
+                    if (imeFallbackBar) imeFallbackBar.classList.add('hidden');
+                    if (controlDock) controlDock.style.display = 'none';
+
+                    const cRect = container.getBoundingClientRect();
+                    const basePanY = panY - autoKeyboardPanShift;
+                    const tapScreenY = cRect.top + basePanY + lastTapRatioY * imgNaturalH * scale;
+                    const safeBottomY = window.visualViewport.height - 64;
+                    if (tapScreenY > safeBottomY) {
+                        const neededShift = -(tapScreenY - (window.visualViewport.height * 0.55));
+                        panY = basePanY + neededShift;
+                        autoKeyboardPanShift = neededShift;
+                        updateTransform();
+                    }
+                } else if (kbdHeight <= 80) {
+                    if (controlDock) controlDock.style.display = '';
+                    if (autoKeyboardPanShift !== 0) {
+                        panY -= autoKeyboardPanShift;
+                        autoKeyboardPanShift = 0;
+                        updateTransform();
+                    }
+                }
+            });
+        }
+
+        window.activateAutoKeyboard = function() {
+            if (!autoImeInput) return;
+            autoImeInput.focus({ preventScroll: true });
+            if (imeFallbackBar) imeFallbackBar.classList.add('hidden');
+        };
+
+        function handleRemoteTextFocus(active, fromClick) {
+            const changed = (remoteTextInputActive !== active);
+            remoteTextInputActive = active;
+            if (!isMobileDevice) {
+                if (imeFallbackBar) imeFallbackBar.classList.add('hidden');
+                return;
+            }
+            if (active) {
+                if (fromClick || changed) {
+                    try { autoImeInput?.focus({ preventScroll: true }); } catch (err) {}
+                    setTimeout(() => {
+                        if (remoteTextInputActive && !isVirtualKeyboardLikelyOpen() && imeFallbackBar) {
+                            imeFallbackBar.classList.remove('hidden');
+                        } else if (imeFallbackBar) {
+                            imeFallbackBar.classList.add('hidden');
+                        }
+                    }, 180);
+                }
+            } else if (fromClick || changed) {
+                try { autoImeInput?.blur(); } catch (err) {}
+                if (imeFallbackBar) imeFallbackBar.classList.add('hidden');
+            }
+        }
+
+        if (autoImeInput) {
+            autoImeInput.addEventListener('focus', () => {
+                lockViewportScroll();
+                if (isVirtualKeyboardLikelyOpen() && imeFallbackBar) {
+                    imeFallbackBar.classList.add('hidden');
+                }
+            });
+            autoImeInput.addEventListener('compositionstart', () => {
+                isImeComposing = true;
+            });
+            autoImeInput.addEventListener('compositionend', () => {
+                isImeComposing = false;
+                const txt = autoImeInput.value;
+                if (txt) {
+                    sendEvent('TEXT', 0, 0, { text: txt });
+                    autoImeInput.value = '';
+                }
+                lockViewportScroll();
+            });
+            autoImeInput.addEventListener('input', () => {
+                if (isImeComposing) return;
+                const txt = autoImeInput.value;
+                if (txt) {
+                    sendEvent('TEXT', 0, 0, { text: txt });
+                    autoImeInput.value = '';
+                }
+                lockViewportScroll();
+            });
+            autoImeInput.addEventListener('keydown', (e) => {
+                lockViewportScroll();
+                if (isImeComposing) return;
+                const keyMap = { 'Backspace': 'backspace', 'Enter': 'enter', 'Tab': 'tab', 'Escape': 'escape' };
+                if (keyMap[e.key]) {
+                    e.preventDefault();
+                    sendKey(keyMap[e.key]);
+                    autoImeInput.value = '';
+                }
+            });
+        }
+
+        window.sendKey = function(key) {
+            sendEvent('KEY', 0, 0, { key: key });
+        };
+
+        window.sendHotkey = function(keys) {
+            sendEvent('HOTKEY', 0, 0, { keys: keys });
+        };
+
+        window.toggleFullscreen = function() {
+            const icon = document.getElementById('fs-icon');
+            if (!document.fullscreenElement) {
+                document.documentElement.requestFullscreen?.().catch(() => {});
+                if (icon) icon.className = 'fa-solid fa-down-left-and-up-right-to-center';
+            } else {
+                document.exitFullscreen?.().catch(() => {});
+                if (icon) icon.className = 'fa-solid fa-up-right-and-down-left-from-center';
+            }
+        };
 
         // --- 터치 및 마우스 조작 인터랙션 ---
         let isTouching = false;
@@ -396,6 +775,13 @@
                 startPanX = panX;
                 startPanY = panY;
 
+                if (inputMode === 'trackpad') {
+                    tpPrevX = startX;
+                    tpPrevY = startY;
+                    tpMoved = false;
+                    return;
+                }
+
                 // 🌟 0.5초 가만히 꾹 누르고 있으면 롱프레스 모드 활성화 (진동 + 대기)
                 const targetClientX = startX;
                 const targetClientY = startY;
@@ -456,6 +842,29 @@
                 const curClientY = e.touches[0].clientY;
                 const dx = curClientX - startX;
                 const dy = curClientY - startY;
+
+                if (inputMode === 'trackpad') {
+                    e.preventDefault();
+                    const stepX = curClientX - tpPrevX;
+                    const stepY = curClientY - tpPrevY;
+                    tpPrevX = curClientX;
+                    tpPrevY = curClientY;
+                    if (Math.hypot(dx, dy) > 4) tpMoved = true;
+
+                    const renderedW = Math.max(1, imgNaturalW * scale);
+                    const renderedH = Math.max(1, imgNaturalH * scale);
+                    const sensitivity = 1.45;
+                    cursorRatioX = Math.max(0, Math.min(1, cursorRatioX + (stepX * sensitivity) / renderedW));
+                    cursorRatioY = Math.max(0, Math.min(1, cursorRatioY + (stepY * sensitivity) / renderedH));
+                    updateVirtualCursorPos();
+
+                    const now = Date.now();
+                    if (now - lastMoveSentAt >= 28) {
+                        lastMoveSentAt = now;
+                        sendEvent('MOVE', cursorRatioX, cursorRatioY);
+                    }
+                    return;
+                }
 
                 // 🌟 [핵심] 롱프레스가 활성화된 상태에서 움직이면 -> 마우스 좌클릭 드래그 실행!
                 if (isLongPressActive) {
@@ -547,18 +956,70 @@
                     return;
                 }
 
-                // 🌟 2) 순수 단일 탭 좌클릭 (0.6초 미만 짧은 탭, 총 이동 거리 25px 이내)
+                // 🌟 2) 트랙패드 모드 단일 탭 (짧은 탭 = 좌클릭, 더블탭 = 더블클릭)
+                if (inputMode === 'trackpad' && !hasPinched && !isPinching && pinchCooldown >= 250) {
+                    if (!tpMoved && touchDuration < 350) {
+                        const now = Date.now();
+                        const dt = now - lastTapAt;
+                        if (lastTapAt > 0 && dt < 420) {
+                            lastTapAt = 0;
+                            if (dt < 260) {
+                                trackpadClick('left');
+                            } else {
+                                trackpadClick('double');
+                            }
+                        } else {
+                            lastTapAt = now;
+                            trackpadClick('left');
+                        }
+                    } else {
+                        sendEvent('MOVE', cursorRatioX, cursorRatioY);
+                    }
+                    isTouching = false;
+                    isPinching = false;
+                    hasPinched = false;
+                    movedSignificantly = false;
+                    e.preventDefault();
+                    return;
+                }
+
+                // 🌟 3) 순수 단일 탭 좌클릭 & 더블탭 인식 (0.6초 미만 짧은 탭, 총 이동 거리 25px 이내)
                 const lastTouch = (e.changedTouches && e.changedTouches[0]) ? e.changedTouches[0] : null;
                 const dist = lastTouch ? Math.hypot(lastTouch.clientX - startX, lastTouch.clientY - startY) : 999;
 
                 if (!hasPinched && !isPinching && pinchCooldown >= 250 && touchDuration < 600 && dist <= 25 && lastTouch) {
                     const clientX = lastTouch.clientX;
                     const clientY = lastTouch.clientY;
-                    showHitMarker(clientX, clientY, false); // 하늘색 좌클릭 마커 즉시 표출
-
                     const pos = screenToImageRatio(clientX, clientY);
                     if (pos.valid) {
-                        sendEvent('CLICK', pos.x, pos.y, { button: 'left' });
+                        const now = Date.now();
+                        const dt = now - lastDirectTapTime;
+                        const tapGap = Math.hypot(clientX - lastDirectTapX, clientY - lastDirectTapY);
+
+                        if (lastDirectTapPos && dt < 450 && tapGap <= 45) {
+                            // 더블탭: 손가락 미세 흔들림 무시하고 첫 번째 탭과 완전히 동일한 좌표로 2번째 클릭/더블클릭 전송
+                            const targetPos = lastDirectTapPos;
+                            showHitMarker(lastDirectTapX, lastDirectTapY, false);
+                            lastTapRatioY = targetPos.y;
+                            lastDirectTapTime = 0;
+                            lastDirectTapPos = null;
+                            if (dt < 260) {
+                                sendEvent('CLICK', targetPos.x, targetPos.y, { button: 'left' });
+                            } else {
+                                sendEvent('CLICK', targetPos.x, targetPos.y, { button: 'double' });
+                            }
+                        } else {
+                            lastDirectTapTime = now;
+                            lastDirectTapX = clientX;
+                            lastDirectTapY = clientY;
+                            lastDirectTapPos = pos;
+                            lastTapRatioY = pos.y;
+                            showHitMarker(clientX, clientY, false); // 하늘색 좌클릭 마커 즉시 표출
+                            sendEvent('CLICK', pos.x, pos.y, { button: 'left' });
+                            if (isMobileDevice && remoteTextInputActive && autoImeInput) {
+                                try { autoImeInput.focus({ preventScroll: true }); } catch (err) {}
+                            }
+                        }
                     }
                     e.preventDefault();
                 }
@@ -599,23 +1060,76 @@
             const pos = screenToImageRatio(e.clientX, e.clientY);
             if (pos.valid) {
                 lastActionEndTime = Date.now();
-                showHitMarker(pos.imgX, pos.imgY, true);
+                showHitMarker(e.clientX, e.clientY, true);
                 sendEvent('CLICK', pos.x, pos.y, { button: 'right' });
             }
         });
 
-        // 데스크톱 마우스 클릭 지원 (터치 후 가상 마우스 클릭 및 핀치 후 합성 클릭 완벽 차단)
-        container.addEventListener('click', (e) => {
-            if (e.ctrlKey) return;
-            if (e.pointerType === 'touch') return;
-            if (Date.now() - lastTouchEndTime < 800 || Date.now() - lastPinchEndTime < 800 || Date.now() - lastActionEndTime < 800) {
-                return;
-            }
+        // 데스크톱 마우스 클릭/드래그/이동/더블클릭 완벽 지원 (터치 후 가상 클릭 완벽 차단)
+        let desktopDragging = false;
+        let desktopDragMoved = false;
+        let desktopDownX = 0, desktopDownY = 0;
 
+        container.addEventListener('mousedown', (e) => {
+            if (e.button !== 0 || e.ctrlKey) return;
+            if (Date.now() - lastTouchEndTime < 800 || Date.now() - lastPinchEndTime < 800) return;
+            const pos = screenToImageRatio(e.clientX, e.clientY);
+            if (!pos.valid) return;
+            desktopDragging = true;
+            desktopDragMoved = false;
+            desktopDownX = e.clientX;
+            desktopDownY = e.clientY;
+            sendEvent('MOUSE_DOWN', pos.x, pos.y, { button: 'left' });
+        });
+
+        container.addEventListener('mousemove', (e) => {
+            if (Date.now() - lastTouchEndTime < 800) return;
+            const now = Date.now();
+            if (desktopDragging && Math.hypot(e.clientX - desktopDownX, e.clientY - desktopDownY) > 4) {
+                desktopDragMoved = true;
+            }
+            if (now - lastMoveSentAt < 28) return;
+            lastMoveSentAt = now;
             const pos = screenToImageRatio(e.clientX, e.clientY);
             if (pos.valid) {
-                showHitMarker(pos.imgX, pos.imgY);
-                sendEvent('CLICK', pos.x, pos.y, { button: 'left' });
+                sendEvent('MOVE', pos.x, pos.y);
+            }
+        });
+
+        container.addEventListener('mouseup', (e) => {
+            if (e.button !== 0 || !desktopDragging) return;
+            desktopDragging = false;
+            const pos = screenToImageRatio(e.clientX, e.clientY);
+            if (pos.valid) {
+                sendEvent('MOUSE_UP', pos.x, pos.y, { button: 'left' });
+                if (!desktopDragMoved) {
+                    showHitMarker(e.clientX, e.clientY, false);
+                }
+            }
+        });
+
+        container.addEventListener('dblclick', (e) => {
+            if (e.ctrlKey || Date.now() - lastTouchEndTime < 800) return;
+            const pos = screenToImageRatio(e.clientX, e.clientY);
+            if (pos.valid) {
+                showHitMarker(e.clientX, e.clientY, false);
+                sendEvent('CLICK', pos.x, pos.y, { button: 'double' });
+            }
+        });
+
+        // 데스크톱 직접 키보드 전달 (입력창 포커스 아닐 때)
+        window.addEventListener('keydown', (e) => {
+            const tag = document.activeElement?.tagName;
+            if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+            const specialMap = {
+                'Enter': 'enter', 'Escape': 'escape', 'Backspace': 'backspace',
+                'Tab': 'tab', 'Delete': 'delete',
+                'ArrowUp': 'up', 'ArrowDown': 'down', 'ArrowLeft': 'left', 'ArrowRight': 'right',
+                'F5': 'f5'
+            };
+            if (specialMap[e.key]) {
+                e.preventDefault();
+                sendKey(specialMap[e.key]);
             }
         });
 

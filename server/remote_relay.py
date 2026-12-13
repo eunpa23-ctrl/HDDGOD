@@ -31,11 +31,11 @@ class RemoteRelay:
     def get_viewer_count(self, client_id: str) -> int:
         return len(self.viewers.get(client_id, set()))
 
-    async def broadcast_frame(self, client_id: str, frame_base64: str):
+    async def broadcast_frame(self, client_id: str, frame_base64: str, text_input: bool = False):
         """단일 client_id에 등록된 뷰어에게 프레임 전송"""
-        await self.broadcast_frame_to_targets([client_id], frame_base64)
+        await self.broadcast_frame_to_targets([client_id], frame_base64, text_input=text_input)
 
-    async def broadcast_frame_to_targets(self, target_ids: list, frame_base64: str):
+    async def broadcast_frame_to_targets(self, target_ids: list, frame_base64: str, text_input: bool = False):
         """다중 식별자(좌석ID, 호스트명, 세션키)에 등록된 모든 뷰어에게 중복 없이 안전하게 1회만 프레임 전송"""
         unique_viewers = set()
         for tid in target_ids:
@@ -47,7 +47,7 @@ class RemoteRelay:
 
         dead_sockets = set()
         import json
-        msg = json.dumps({"frame": frame_base64, "dpr": 1.0})
+        msg = json.dumps({"frame": frame_base64, "dpr": 1.0, "text_input": bool(text_input)})
         for ws in unique_viewers:
             try:
                 await ws.send_text(msg)

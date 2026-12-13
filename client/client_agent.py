@@ -26,6 +26,7 @@ from client.power_policy import PowerPolicy
 from client.windows_optimizer import WindowsOptimizer
 from client.netflix_bot import NetflixBot
 from client.screen_streamer import ScreenStreamer
+from client.desktop_guard import DesktopIconArranger
 from client.client_tray import ClientTrayUI
 from client.log_streamer import WebSocketLogHandler
 
@@ -54,6 +55,7 @@ class ZeusClientAgent:
         self.otp_sent = False
         self.cred_needed = False
         self.cred_requested = 0
+        self._boot_icons_arranged = False
 
         # 실시간 로그 스트리머: 모든 로그를 서버 대시보드로 자동 전송
         self.ws_log_handler = WebSocketLogHandler(agent_ref=self, level=logging.INFO)
@@ -359,6 +361,15 @@ class ZeusClientAgent:
                 elif action == CommandType.LOCK_PICA:
                     # 카운터 서버 직접 제어로 일원화 (손님 PC 매크로 실행 안 함)
                     logger.info("ℹ️ [원격 명령] 피카 잠금 복구는 카운터 서버에서 직접 제어되므로 손님 PC 매크로는 건너뜁니다.")
+                elif action in (CommandType.CAPTURE_ICON_LAYOUT, "CAPTURE_ICON_LAYOUT"):
+                    logger.info("🖼️ [원격 명령] 바탕화면 아이콘 배치 추출 및 서버 전송 실행...")
+                    asyncio.create_task(asyncio.to_thread(self.capture_and_upload_icon_layout))
+                elif action in (CommandType.ARRANGE_ICONS, "ARRANGE_ICONS"):
+                    logger.info("🧹 [원격 명령] 바탕화면 아이콘 자동 정렬 실행...")
+                    asyncio.create_task(asyncio.to_thread(self.apply_icon_layout, False))
+                elif action in (CommandType.NORMALIZE_BROWSER_WINDOW, "NORMALIZE_BROWSER_WINDOW"):
+                    logger.info("🪟 [원격 명령] 인터넷 창 크기/개수 자동 통일 실행...")
+                    asyncio.create_task(asyncio.to_thread(self.normalize_browser_windows))
 
             elif p_type == PacketType.OTP_SUBMIT:
                 # 네이버 메일에서 자동 추출되었거나 점주가 입력한 4자리 코드
@@ -475,6 +486,10 @@ class ZeusClientAgent:
                             os.remove(crash_log_path) # 성공 시 삭제
                         except Exception:
                             pass
+
+                    if not self.is_server_node() and not self._boot_icons_arranged:
+                        self._boot_icons_arranged = True
+                        asyncio.create_task(self._boot_arrange_icons_delayed())
                             
                     await asyncio.gather(
                         self.run_heartbeat_loop(ws),
@@ -492,6 +507,70 @@ class ZeusClientAgent:
         if getattr(sys, "frozen", False):
             return os.path.dirname(os.path.abspath(sys.executable))
         return ROOT_DIR
+
+    async def _boot_arrange_icons_delayed(self):
+        await asyncio.sleep(3.0)
+        await asyncio.to_thread(self.apply_icon_layout, False)
+
+    def capture_and_upload_icon_layout(self):
+        """현재 PC 바탕화면 아이콘 좌표 및 바로가기(.lnk)를 캡처해 관리 서버로 업로드"""
+        import requests
+        try:
+            arranger = DesktopIconArranger()
+            data = arranger.capture_layout()
+            names = [it.get("name", "") for it in data.get("raw_items", [])]
+            shortcuts = arranger.collect_desktop_shortcuts(names)
+            url = f"http://{self.server_ip}:{self.server_port}/api/icon_layout/capture"
+            res = requests.post(url, json={"client_id": self.client_id, "layout": data, "shortcuts": shortcuts}, timeout=8)
+            logger.info(f"🖼️ 바탕화면 아이콘 레이아웃 업로드 완료: HTTP {res.status_code} (바로가기 {len(shortcuts)}개)")
+        except Exception as e:
+            logger.error(f"아이콘 레이아웃 업로드 실패: {e}")
+
+    def apply_icon_layout(self, force: bool = False):
+        """서버 표준 바로가기 동기화(없는 파일 복사 + 중복 삭제) 후 아이콘 자동 정렬"""
+        import requests
+        if self.is_server_node():
+            return
+        if not force and self.get_pica_state() == "USING":
+            logger.info("손님 이용 중(USING)이므로 바탕화면 아이콘 정렬을 건너뜁니다.")
+            return
+        try:
+            arranger = DesktopIconArranger()
+            try:
+                sc_res = requests.get(f"http://{self.server_ip}:{self.server_port}/api/icon_layout/shortcuts", timeout=6)
+                if sc_res.status_code == 200:
+                    sc_data = sc_res.json().get("shortcuts", {})
+                    if sc_data:
+                        sync_res = arranger.sync_shortcuts(sc_data)
+                        logger.info(f"📋 바로가기 동기화 결과: {sync_res}")
+            except Exception as se:
+                logger.warning(f"바로가기 동기화 생략: {se}")
+
+            url = f"http://{self.server_ip}:{self.server_port}/api/icon_layout"
+            res = requests.get(url, timeout=4)
+            if res.status_code != 200:
+                return
+            layout = res.json()
+            if not layout.get("items"):
+                return
+            result = arranger.arrange_icons(layout)
+            logger.info(f"🧹 바탕화면 아이콘 정렬 완료: {result}")
+        except Exception as e:
+            logger.error(f"바탕화면 아이콘 정렬 실패: {e}")
+
+    def normalize_browser_windows(self):
+        """열려있는 인터넷 창(크롬/엣지)을 1개만 남기고 우측 하단 작은 크기로 통일"""
+        if self.is_server_node():
+            return
+        if self.get_pica_state() == "USING":
+            logger.info("⛔ [창 통일] 손님 이용 중(USING)이므로 실행 건너뜀")
+            return
+        try:
+            arranger = DesktopIconArranger()
+            result = arranger.normalize_browser_windows()
+            logger.info(f"🪟 인터넷 창 통일 완료: {result}")
+        except Exception as e:
+            logger.error(f"인터넷 창 통일 실패: {e}")
 
     def check_and_apply_update(self, force=False):
         """서버와 버전을 비교하고 새 버전이 있거나 force=True면 덮어쓰기 업데이트 수행 (GUI 포함)"""

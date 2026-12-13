@@ -243,6 +243,7 @@ async def lifespan(app):
         asyncio.create_task(telegram_alert_loop())
         asyncio.create_task(morning_health_report_daemon())
     asyncio.create_task(auto_optimize_loop())
+    asyncio.create_task(icon_arrange_scheduler_loop())
     from server.pica_watchdog import pica_dog
     from common.config import config as cfg
     pica_dog.load_config(cfg)
@@ -1816,6 +1817,144 @@ async def morning_health_report_daemon():
 
         except Exception as e:
             logger.error(f"모닝 리포트 데몬 예외: {e}")
+
+        await asyncio.sleep(30)
+
+
+ICON_LAYOUT_FILE = os.path.join(PROJECT_ROOT, "server", "desktop_icon_layout.json")
+STANDARD_SHORTCUTS_DIR = os.path.join(PROJECT_ROOT, "server", "standard_shortcuts")
+pending_icon_arrange_seats = set()
+
+@app.get("/api/icon_layout")
+async def get_icon_layout():
+    """저장된 바탕화면 표준 아이콘 배치 조회"""
+    if os.path.exists(ICON_LAYOUT_FILE):
+        try:
+            with open(ICON_LAYOUT_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception as e:
+            logger.warning(f"아이콘 레이아웃 읽기 오류: {e}")
+    return {"items": []}
+
+@app.get("/api/icon_layout/shortcuts")
+async def get_standard_shortcuts():
+    """저장된 표준 바탕화면 바로가기(.lnk) 목록 반환"""
+    import base64
+    shortcuts = {}
+    if os.path.isdir(STANDARD_SHORTCUTS_DIR):
+        for fname in os.listdir(STANDARD_SHORTCUTS_DIR):
+            if fname.lower().endswith(".lnk"):
+                fpath = os.path.join(STANDARD_SHORTCUTS_DIR, fname)
+                if os.path.isfile(fpath):
+                    with open(fpath, "rb") as f:
+                        shortcuts[fname] = base64.b64encode(f.read()).decode("ascii")
+    return {"shortcuts": shortcuts}
+
+@app.post("/api/icon_layout/capture")
+async def save_captured_icon_layout(payload: dict):
+    """기준 PC에서 캡처한 바탕화면 아이콘을 표준 격자로 변환 후 저장 (Edge=네이버 옆, 넷플릭스=Edge 옆)"""
+    from datetime import datetime
+    raw = payload.get("layout", {})
+    raw_items = raw.get("raw_items", [])
+    sw = int(raw.get("screen_w", 1920) or 1920)
+    sh = int(raw.get("screen_h", 1080) or 1080)
+    cw = max(50, int(raw.get("cell_w", 76) or 76))
+    ch = max(60, int(raw.get("cell_h", 101) or 101))
+    if not raw_items:
+        return {"status": "error", "message": "raw_items empty"}
+
+    # 왼쪽 주 영역(x < 화면 절반) 기준으로 원점(min_x, min_y) 산출
+    left_items = [it for it in raw_items if it.get("x", 0) < sw * 0.5]
+    base_items = left_items if left_items else raw_items
+    min_x = min(it["x"] for it in base_items)
+    min_y = min(it["y"] for it in base_items)
+
+    items = []
+    naver_pos = None
+    for it in raw_items:
+        name = str(it.get("name", "")).strip()
+        if not name:
+            continue
+        col = max(0, round((it["x"] - min_x) / cw))
+        row = max(0, round((it["y"] - min_y) / ch))
+        items.append({"name": name, "col": col, "row": row})
+        if "네이버" in name and naver_pos is None:
+            naver_pos = (col, row)
+
+    # 사장님 지정 규칙: Edge는 네이버 옆(col+1), 넷플릭스는 Edge 옆(col+2)
+    if naver_pos is not None:
+        nc, nr = naver_pos
+        for entry in items:
+            low = entry["name"].lower()
+            if "edge" in low:
+                entry["col"] = nc + 1
+                entry["row"] = nr
+            elif "넷플릭스" in entry["name"] or "netflix" in low:
+                entry["col"] = nc + 2
+                entry["row"] = nr
+
+    layout_doc = {
+        "source_client": payload.get("client_id", ""),
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "origin_x_ratio": round(min_x / sw, 4),
+        "origin_y_ratio": round(min_y / sh, 4),
+        "items": items,
+    }
+    with open(ICON_LAYOUT_FILE, "w", encoding="utf-8") as f:
+        json.dump(layout_doc, f, ensure_ascii=False, indent=2)
+
+    shortcuts = payload.get("shortcuts", {})
+    saved_sc = 0
+    if isinstance(shortcuts, dict) and shortcuts:
+        import base64
+        os.makedirs(STANDARD_SHORTCUTS_DIR, exist_ok=True)
+        for fname, b64 in shortcuts.items():
+            safe_name = os.path.basename(str(fname))
+            if not safe_name.lower().endswith(".lnk"):
+                continue
+            try:
+                with open(os.path.join(STANDARD_SHORTCUTS_DIR, safe_name), "wb") as f:
+                    f.write(base64.b64decode(b64))
+                saved_sc += 1
+            except Exception as se:
+                logger.warning(f"표준 바로가기 저장 실패({safe_name}): {se}")
+
+    logger.info(f"🖼️ 표준 아이콘 레이아웃 저장 완료 ({len(items)}개, 바로가기 {saved_sc}개, 기준: {layout_doc['source_client']})")
+    return {"status": "ok", "count": len(items), "shortcuts": saved_sc, "naver_pos": naver_pos}
+
+async def icon_arrange_scheduler_loop():
+    """매일 새벽 04:30 빈자리 자동 정렬 + 사용 중 좌석은 퇴실(LOCKED) 후 자동 지연 정렬"""
+    from datetime import datetime
+    last_arrange_date = ""
+    while True:
+        try:
+            now = datetime.now()
+            today_str = now.strftime("%Y-%m-%d")
+
+            if os.path.exists(ICON_LAYOUT_FILE):
+                if now.hour == 4 and now.minute >= 30 and last_arrange_date != today_str:
+                    for s in range(1, 9):
+                        pending_icon_arrange_seats.add(s)
+                    last_arrange_date = today_str
+                    logger.info(f"🧹 [새벽 자동 정렬] 1~8번 좌석 아이콘 정렬 대기열 등록 ({today_str})")
+
+                if pending_icon_arrange_seats:
+                    from server.pica_counter_controller import get_counter_seat_states
+                    c_states = await asyncio.to_thread(get_counter_seat_states)
+                    for seat in list(pending_icon_arrange_seats):
+                        st = c_states.get(seat) if c_states else None
+                        if st == "USING":
+                            continue
+                        if st == "LOCKED":
+                            cid = f"PC-{seat:02d}"
+                            ws = get_client_ws(cid)
+                            if ws:
+                                pkt = make_packet(PacketType.COMMAND, {"action": CommandType.ARRANGE_ICONS})
+                                await ws.send_text(pkt)
+                                pending_icon_arrange_seats.discard(seat)
+                                logger.info(f"🧹 [{cid}] 빈자리(LOCKED) 확인 -> 바탕화면 아이콘 자동 정렬 명령 전송 완료")
+        except Exception as e:
+            logger.error(f"아이콘 자동 정렬 스케줄러 예외: {e}")
 
         await asyncio.sleep(30)
 
